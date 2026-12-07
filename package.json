@@ -24,14 +24,14 @@
     "prepare": "husky"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.8",
-    "@types/node": "^22.20.5",
+    "@biomejs/biome": "^2.6.9",
+    "@types/node": "^22.20.7",
     "husky": "^9.1.7",
-    "knip": "^6.48.0",
-    "lint-staged": "^17.6.2",
+    "knip": "^6.49.0",
+    "lint-staged": "^17.6.3",
     "typescript": "^7.0.2",
-    "vite": "^8.3.8",
-    "vitest": "^5.1.1"
+    "vite": "^8.4.0",
+    "vitest": "^5.1.2"
   },
   "lint-staged": {
     "*.{ts,tsx,js,mjs,json}": "biome check --write --no-errors-on-unmatched"
