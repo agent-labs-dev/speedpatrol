@@ -21,6 +21,6 @@
   "dependencies": {
     "@speedpatrol/core": "workspace:*",
     "@speedpatrol/stats": "workspace:*",
-    "playwright": "1.65.1"
+    "playwright": "1.65.2"
   }
 }
