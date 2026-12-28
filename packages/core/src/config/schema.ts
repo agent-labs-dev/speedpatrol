@@ -352,7 +352,7 @@ export const agentsSchema = z
         minImprovement: z.number().min(0).default(0.05),
         /** Commands the optimizer must pass before an experiment can be accepted. */
         checks: z.array(z.string().min(1)).default([]),
-        /** Exact repo-relative files the optimizer is allowed to change. */
+        /** Repo-relative files or directory prefixes the optimizer is allowed to change. */
         allowedPaths: z.array(z.string().min(1)).default([]),
         /**
          * Conventional-commit scope of an experiment's commit and PR title
