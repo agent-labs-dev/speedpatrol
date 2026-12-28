@@ -285,6 +285,146 @@ describe('optimizer enforced policy visibility (#75)', () => {
     }
   });
 
+  it.each(['src/nav/../nav/bench.mjs', '/src/nav/bench.mjs', 'src//nav/bench.mjs'])(
+    'rejects malformed protectedPaths entry before starting the optimizer: %s',
+    async (protectedPath) => {
+      const root = mkdtempSync(join(tmpdir(), 'speedpatrol-opt-bad-protected-'));
+      const repo = join(root, 'repo');
+      const profileDir = join(root, 'external-profile');
+      try {
+        mkdirSync(join(repo, 'src/nav'), { recursive: true });
+        mkdirSync(join(profileDir, '.speedpatrol'), { recursive: true });
+        writeFileSync(join(repo, 'src/nav/bench.mjs'), 'export const harness = true;\n');
+        gitIn(repo, 'init', '-q', '-b', 'main');
+        gitIn(repo, 'add', '-A');
+        gitIn(repo, 'commit', '-q', '-m', 'initial');
+        const baseSha = gitIn(repo, 'rev-parse', 'HEAD');
+
+        writeFileSync(
+          join(profileDir, '.speedpatrol/speedpatrol.yml'),
+          JSON.stringify({
+            version: 1,
+            project: { name: 'demo', source: repo },
+            defaults: { iterations: 1, warmup: 0 },
+            benchmarks: [
+              {
+                id: 'app.nav',
+                kind: 'command',
+                run: 'node -e "process.exit(0)"',
+                measures: ['src/nav'],
+              },
+              {
+                id: 'app.other',
+                kind: 'command',
+                run: 'node src/nav/bench.mjs',
+                protectedPaths: [protectedPath],
+              },
+            ],
+            agents: {
+              optimizer: {
+                enabled: true,
+                use: { runtime: 'cli', command: `node ${fakeAgent} {mcp}` },
+                timeoutMinutes: 5,
+                checks: ['node -e "process.exit(0)"'],
+                allowedPaths: ['src/nav'],
+              },
+            },
+          }),
+        );
+
+        process.env.FAKE_AGENT_SCRIPT = JSON.stringify([
+          { edit: { file: 'src/nav/bench.mjs', from: 'true', to: 'false' } },
+          { tool: 'check_policy' },
+          { tool: 'finish', input: { title: 'No change', summary: 'No candidate.' } },
+        ]);
+
+        const loaded = await loadConfig(profileDir);
+        const store = new Store(loaded.dir);
+        const result = await runOptimizer({
+          loaded,
+          store,
+          benchmark: loaded.benchmarks[0]!,
+          baseSha,
+          log: () => {},
+        });
+
+        expect(result.experiment.status).toBe('rejected');
+        expect(result.experiment.reason).toBe('Optimizer checks and allowedPaths must be declared.');
+        expect(await store.sessions()).toHaveLength(0);
+      } finally {
+        delete process.env.FAKE_AGENT_SCRIPT;
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each([['.speedpatrol'], ['.speedpatrol/bench.mjs']])(
+    'rejects source .speedpatrol in allowedPaths even when an external profile is active: %s',
+    async (allowedPath) => {
+      const root = mkdtempSync(join(tmpdir(), 'speedpatrol-opt-ext-dotdir-'));
+      const repo = join(root, 'repo');
+      const profileDir = join(root, 'external-profile');
+      try {
+        mkdirSync(join(repo, '.speedpatrol'), { recursive: true });
+        mkdirSync(join(profileDir, '.speedpatrol'), { recursive: true });
+        writeFileSync(join(repo, '.speedpatrol/bench.mjs'), 'export const harness = true;\n');
+        gitIn(repo, 'init', '-q', '-b', 'main');
+        gitIn(repo, 'add', '-A');
+        gitIn(repo, 'commit', '-q', '-m', 'initial');
+        const baseSha = gitIn(repo, 'rev-parse', 'HEAD');
+
+        writeFileSync(
+          join(profileDir, '.speedpatrol/speedpatrol.yml'),
+          JSON.stringify({
+            version: 1,
+            project: { name: 'demo', source: repo },
+            defaults: { iterations: 1, warmup: 0 },
+            benchmarks: [
+              {
+                id: 'app.nav',
+                kind: 'command',
+                run: 'node .speedpatrol/bench.mjs',
+                measures: ['.speedpatrol'],
+              },
+            ],
+            agents: {
+              optimizer: {
+                enabled: true,
+                use: { runtime: 'cli', command: `node ${fakeAgent} {mcp}` },
+                timeoutMinutes: 5,
+                checks: ['node -e "process.exit(0)"'],
+                allowedPaths: [allowedPath],
+              },
+            },
+          }),
+        );
+
+        process.env.FAKE_AGENT_SCRIPT = JSON.stringify([
+          { edit: { file: '.speedpatrol/bench.mjs', from: 'true', to: 'false' } },
+          { tool: 'check_policy' },
+          { tool: 'finish', input: { title: 'No change', summary: 'No candidate.' } },
+        ]);
+
+        const loaded = await loadConfig(profileDir);
+        const store = new Store(loaded.dir);
+        const result = await runOptimizer({
+          loaded,
+          store,
+          benchmark: loaded.benchmarks[0]!,
+          baseSha,
+          log: () => {},
+        });
+
+        expect(result.experiment.status).toBe('rejected');
+        expect(result.experiment.reason).toBe('Optimizer checks and allowedPaths must be declared.');
+        expect(await store.sessions()).toHaveLength(0);
+      } finally {
+        delete process.env.FAKE_AGENT_SCRIPT;
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
   it('refuses premature clean finish with zero measurements while time remains, then accepts finish after measuring', async () => {
     const root = mkdtempSync(join(tmpdir(), 'speedpatrol-opt-continue-'));
     const repo = join(root, 'repo');

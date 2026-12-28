@@ -44,7 +44,7 @@ function normalizePolicyPath(entry: string): string {
 }
 
 function isValidPolicyPath(entry: string): boolean {
-  if (!entry || entry.startsWith('/') || entry.startsWith('\\')) return false;
+  if (!entry || entry.startsWith('/') || entry.startsWith('\\') || /^[A-Za-z]:/.test(entry)) return false;
   const clean = normalizePolicyPath(entry);
   if (!clean || clean === '.') return false;
   return clean.split('/').every((part) => part !== '' && part !== '.' && part !== '..');
@@ -82,7 +82,7 @@ async function worktreePolicyViolation(
   worktree: string,
   allowedPaths: readonly string[],
   protectedPaths: ReadonlySet<string>,
-  configDir?: string,
+  configGuards: readonly string[],
 ): Promise<string | undefined> {
   const status = await git(worktree, ['status', '--porcelain', '--untracked-files=all']);
   const untracked = status
@@ -100,7 +100,7 @@ async function worktreePolicyViolation(
   const protectedHits = [...changedTracked].filter(
     (path) =>
       [...protectedPaths].some((protectedPath) => pathMatchesEntry(path, protectedPath)) ||
-      (configDir !== undefined && pathMatchesEntry(path, configDir)),
+      configGuards.some((guard) => pathMatchesEntry(path, guard)),
   );
   if (protectedHits.length > 0) {
     return `Changed paths hit protectedPaths: ${protectedHits.join(', ')}`;
@@ -217,19 +217,21 @@ export async function runOptimizer(options: {
   const configInRepo = rawConfigFile !== '..' && !rawConfigFile.startsWith(`..${sep}`) && !isAbsolute(rawConfigFile);
   const configFile = configInRepo ? normalizePolicyPath(rawConfigFile) : undefined;
   const configDir = configInRepo ? normalizePolicyPath(relative(loaded.source, loaded.dir)) : undefined;
-  const configGuard = configDir || configFile;
+  const configGuards = [
+    ...new Set(['.speedpatrol', ...(configDir ? [configDir] : []), ...(configFile ? [configFile] : [])]),
+  ];
   if (
     config.checks.length === 0 ||
     config.allowedPaths.length === 0 ||
     benchmark.measures.length === 0 ||
     benchmark.measures.some((path) => !isValidPolicyPath(path)) ||
+    [...protectedPaths].some((path) => !isValidPolicyPath(path)) ||
     config.allowedPaths.some(
       (path) =>
         !isValidPolicyPath(path) ||
         !benchmark.measures.some((measured) => pathMatchesEntry(path, measured)) ||
         [...protectedPaths].some((protectedPath) => pathMatchesEntry(path, protectedPath)) ||
-        (configFile !== undefined && pathMatchesEntry(configFile, path)) ||
-        (configDir !== undefined && pathMatchesEntry(path, configDir)),
+        configGuards.some((guard) => pathMatchesEntry(path, guard) || pathMatchesEntry(guard, path)),
     )
   ) {
     await save({ status: 'rejected', reason: 'Optimizer checks and allowedPaths must be declared.' });
@@ -268,7 +270,7 @@ export async function runOptimizer(options: {
         {},
         [],
         async () => {
-          const violation = await worktreePolicyViolation(worktree, config.allowedPaths, protectedPaths, configGuard);
+          const violation = await worktreePolicyViolation(worktree, config.allowedPaths, protectedPaths, configGuards);
           if (violation) {
             return {
               text: `Policy violation: ${violation}\nAllowed paths: ${config.allowedPaths.join(', ')}`,
@@ -293,7 +295,7 @@ export async function runOptimizer(options: {
         {},
         [],
         async () => {
-          const violation = await worktreePolicyViolation(worktree, config.allowedPaths, protectedPaths, configGuard);
+          const violation = await worktreePolicyViolation(worktree, config.allowedPaths, protectedPaths, configGuards);
           if (violation) {
             return {
               text: `Refused to measure: ${violation}\nAllowed paths: ${config.allowedPaths.join(', ')}\nRevert disallowed changes or remove untracked files before measuring.`,
@@ -384,7 +386,7 @@ export async function runOptimizer(options: {
       await save({ status: 'rejected', reason: 'The optimizer made no change.' });
       return { experiment };
     }
-    const violation = await worktreePolicyViolation(worktree, config.allowedPaths, protectedPaths, configGuard);
+    const violation = await worktreePolicyViolation(worktree, config.allowedPaths, protectedPaths, configGuards);
     if (violation) {
       await save({ status: 'rejected', reason: violation });
       return { experiment };
