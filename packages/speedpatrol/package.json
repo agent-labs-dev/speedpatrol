@@ -27,8 +27,8 @@
     "build": "node build.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
-    "playwright": "1.65.2",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "playwright": "1.66.1",
     "yaml": "^2.9.1",
     "zod": "^4.6.7"
   },
