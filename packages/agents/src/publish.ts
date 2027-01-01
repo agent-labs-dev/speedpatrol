@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import {
   type Comparison,
   type Experiment,
@@ -7,9 +8,16 @@ import {
   type MetricComparison,
   type Regression,
   type Store,
+  tryGit,
   type Unit,
 } from '@speedpatrol/core';
+import { removeCheckout } from '@speedpatrol/probes';
 import { comparisonMarkdown, formatPct, formatValue } from '@speedpatrol/stats';
+
+async function removeExperimentWorktree(source: string, worktree: string, branch?: string): Promise<void> {
+  if (worktree) await removeCheckout(source, worktree);
+  if (branch) await tryGit(source, ['branch', '-D', branch]);
+}
 
 /**
  * Creates each label on the target repo, so the first `--label` on a repo that
@@ -192,6 +200,7 @@ export async function publish(
         prUrl: url,
         updatedAt: new Date().toISOString(),
       });
+      await removeExperimentWorktree(loaded.source, experiment.worktree, experiment.branch);
       result.pullRequests.push(url);
     } catch (error) {
       result.errors.push(`PR ${experiment.id}: ${(error as Error).message}`);
@@ -202,6 +211,18 @@ export async function publish(
 
 /** A closed issue dismisses (not planned) or fixes (completed) its regression. */
 export async function syncGithub(loaded: LoadedConfig, store: Store): Promise<void> {
+  for (const experiment of await store.listExperiments()) {
+    if (experiment.status !== 'published' && experiment.status !== 'rejected' && experiment.status !== 'failed') {
+      continue;
+    }
+    const hasWorktree = Boolean(experiment.worktree && existsSync(experiment.worktree));
+    const hasBranch = Boolean(
+      experiment.branch && (await tryGit(loaded.source, ['branch', '--list', experiment.branch])),
+    );
+    if (hasWorktree || hasBranch) {
+      await removeExperimentWorktree(loaded.source, experiment.worktree, experiment.branch);
+    }
+  }
   if (!loaded.config.agents.github.enabled) return;
   for (const regression of await store.listRegressions()) {
     if (!regression.issueUrl || regression.status === 'dismissed' || regression.status === 'fixed') continue;

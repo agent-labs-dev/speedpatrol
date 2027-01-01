@@ -1,5 +1,5 @@
 import type { LoadedConfig, Run, Store } from '@speedpatrol/core';
-import { abCompare, checkout } from '@speedpatrol/probes';
+import { abCompare, checkout, pruneCheckouts } from '@speedpatrol/probes';
 import { comparisonMarkdown, diffHotspots, formatValue } from '@speedpatrol/stats';
 import type { Tool } from '../types.js';
 import { str, tool } from './schema.js';
@@ -38,19 +38,23 @@ export function measureCommitTool(loaded: LoadedConfig, store: Store, log: (line
       const ids = (input.benchmarks as string[] | undefined) ?? [];
       const head = await checkout(loaded.source, store, str(input, 'sha'));
       const base = await checkout(loaded.source, store, str(input, 'against'));
-      const { comparison } = await abCompare({
-        loaded,
-        store,
-        base: { label: base.sha.slice(0, 8), dir: base.dir },
-        head: { label: head.sha.slice(0, 8), dir: head.dir },
-        only: ids,
-        profile: false,
-        log,
-      });
-      return {
-        text: comparisonMarkdown(comparison),
-        summary: `${head.sha.slice(0, 8)} vs ${base.sha.slice(0, 8)}: ${comparison.verdict}.`,
-      };
+      try {
+        const { comparison } = await abCompare({
+          loaded,
+          store,
+          base: { label: base.sha.slice(0, 8), dir: base.dir },
+          head: { label: head.sha.slice(0, 8), dir: head.dir },
+          only: ids,
+          profile: false,
+          log,
+        });
+        return {
+          text: comparisonMarkdown(comparison),
+          summary: `${head.sha.slice(0, 8)} vs ${base.sha.slice(0, 8)}: ${comparison.verdict}.`,
+        };
+      } finally {
+        await pruneCheckouts(loaded.source, store, { keep: [head.dir, base.dir], max: 4 });
+      }
     },
     { exclusive: true },
   );

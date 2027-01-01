@@ -13,7 +13,7 @@ import {
   type Store,
   tryGit,
 } from '@speedpatrol/core';
-import { abCompare, checkout, prepare, runTimed } from '@speedpatrol/probes';
+import { abCompare, checkout, prepare, removeCheckout, runTimed } from '@speedpatrol/probes';
 import { comparisonMarkdown, formatPct } from '@speedpatrol/stats';
 import { loadMeasuredConfig } from '../measured-config.js';
 import { runRole } from '../session.js';
@@ -453,12 +453,12 @@ export async function runOptimizer(options: {
     return { experiment };
   } finally {
     for (const dir of [verificationDir, verificationBaseDir]) {
-      if (existsSync(dir)) await tryGit(loaded.source, ['worktree', 'remove', '--force', dir]);
+      if (existsSync(dir)) await removeCheckout(loaded.source, dir);
     }
     // A rejected or failed experiment leaves nothing behind; an improved one
     // keeps its branch for the PR.
-    if (experiment.status !== 'improved' && existsSync(worktree)) {
-      await tryGit(loaded.source, ['worktree', 'remove', '--force', worktree]);
+    if (experiment.status !== 'improved') {
+      if (existsSync(worktree)) await removeCheckout(loaded.source, worktree);
       await tryGit(loaded.source, ['branch', '-D', branch]);
     }
   }

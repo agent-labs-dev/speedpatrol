@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, relative } from 'node:path';
 import { Store } from '@speedpatrol/core';
 import { expect, test, vi } from 'vitest';
-import { checkout, removeCheckout } from './compare.js';
+import { checkout, pruneCheckouts, removeCheckout } from './compare.js';
 
 test('measured source copies live outside the repository and remain reusable', async () => {
   const scratch = join(homedir(), '.cache', 'agent-scratch');
@@ -48,6 +49,68 @@ test('measured source copies live outside the repository and remain reusable', a
   } finally {
     vi.unstubAllEnvs();
     if (worktree) await removeCheckout(repo, worktree);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('pruneCheckouts removes older cached worktrees while keeping pinned and newest entries', async () => {
+  const scratch = join(homedir(), '.cache', 'agent-scratch');
+  await mkdir(scratch, { recursive: true });
+  const root = await mkdtemp(join(scratch, 'speedpatrol-prune-'));
+  const repo = join(root, 'repo');
+  try {
+    await mkdir(repo);
+    execFileSync('git', ['init', '-q', repo]);
+    const commit = async (name: string) => {
+      await writeFile(join(repo, 'step.txt'), `${name}\n`);
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync(
+        'git',
+        [
+          '-c',
+          'user.name=Test',
+          '-c',
+          'user.email=test@example.com',
+          '-c',
+          'commit.gpgsign=false',
+          'commit',
+          '-qm',
+          name,
+        ],
+        { cwd: repo },
+      );
+      return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+    };
+    const sha1 = await commit('one');
+    const sha2 = await commit('two');
+    const sha3 = await commit('three');
+    const sha4 = await commit('four');
+
+    vi.stubEnv('XDG_CACHE_HOME', join(root, 'cache'));
+    const store = new Store(join(repo, '.speedpatrol'));
+    const c1 = await checkout(repo, store, sha1);
+    const c2 = await checkout(repo, store, sha2);
+    const c3 = await checkout(repo, store, sha3);
+    const c4 = await checkout(repo, store, sha4);
+
+    // Reusing c2 refreshes its recency so pruning to max 2 with c4 pinned keeps c4 and c2.
+    await new Promise((done) => setTimeout(done, 30));
+    await checkout(repo, store, sha2);
+
+    const removed = await pruneCheckouts(repo, store, { keep: [sha4], max: 2 });
+    expect(removed.sort()).toEqual([c1.dir, c3.dir].sort());
+    expect(existsSync(c1.dir)).toBe(false);
+    expect(existsSync(c3.dir)).toBe(false);
+    expect(existsSync(c2.dir)).toBe(true);
+    expect(existsSync(c4.dir)).toBe(true);
+
+    const listed = execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: repo, encoding: 'utf8' });
+    expect(listed).not.toContain(c1.dir);
+    expect(listed).not.toContain(c3.dir);
+    expect(listed).toContain(c2.dir);
+    expect(listed).toContain(c4.dir);
+  } finally {
+    vi.unstubAllEnvs();
     await rm(root, { recursive: true, force: true });
   }
 });

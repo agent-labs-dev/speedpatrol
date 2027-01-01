@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
-import { mkdir, realpath, rm } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { mkdir, readdir, realpath, rm, stat, utimes } from 'node:fs/promises';
+import { basename, join, resolve } from 'node:path';
 import {
   type BaselineEntry,
   type Comparison,
@@ -132,13 +132,59 @@ export async function checkout(repo: string, store: Store, ref: string): Promise
   if (!existsSync(dir)) {
     await mkdir(store.workspacePath('checkouts'), { recursive: true });
     await git(repo, ['worktree', 'add', '--detach', '--force', dir, sha]);
+  } else {
+    const now = new Date();
+    await utimes(dir, now, now).catch(() => {});
   }
   return { dir, sha };
 }
 
 export async function removeCheckout(repo: string, dir: string): Promise<void> {
-  await tryGit(repo, ['worktree', 'remove', '--force', dir]);
+  const removed = await tryGit(repo, ['worktree', 'remove', '--force', dir]);
   await rm(dir, { recursive: true, force: true });
+  if (removed === undefined) await tryGit(repo, ['worktree', 'prune']);
+}
+
+/**
+ * Removes older cached detached checkouts under `checkouts/`, keeping every
+ * entry named in `keep` plus the most recently used checkouts up to `max`.
+ */
+export async function pruneCheckouts(
+  repo: string,
+  store: Store,
+  options: { keep?: Iterable<string | undefined>; max?: number } = {},
+): Promise<string[]> {
+  const root = store.workspacePath('checkouts');
+  if (!existsSync(root)) return [];
+  const keep = new Set<string>();
+  for (const item of options.keep ?? []) {
+    if (!item) continue;
+    const base = basename(item);
+    keep.add(base);
+    if (base.length > 12) keep.add(base.slice(0, 12));
+  }
+  const max = Math.max(0, options.max ?? 2);
+  const entries = await readdir(root, { withFileTypes: true });
+  const candidates: Array<{ name: string; dir: string; mtimeMs: number }> = [];
+  let kept = 0;
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const dir = join(root, entry.name);
+    if (keep.has(entry.name)) {
+      kept++;
+      continue;
+    }
+    const info = await stat(dir).catch(() => undefined);
+    candidates.push({ name: entry.name, dir, mtimeMs: info?.mtimeMs ?? 0 });
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const spare = Math.max(0, max - kept);
+  const removed: string[] = [];
+  for (const item of candidates.slice(spare)) {
+    await removeCheckout(repo, item.dir);
+    removed.push(item.dir);
+  }
+  return removed;
 }
 
 export type Side = { label: string; dir: string };

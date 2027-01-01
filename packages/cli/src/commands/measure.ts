@@ -10,7 +10,15 @@ import {
   type Thresholds,
   tryGit,
 } from '@speedpatrol/core';
-import { abCompare, checkout, compareWithBaseline, measure, prepare, recordBaseline } from '@speedpatrol/probes';
+import {
+  abCompare,
+  checkout,
+  compareWithBaseline,
+  measure,
+  prepare,
+  pruneCheckouts,
+  recordBaseline,
+} from '@speedpatrol/probes';
 import { comparisonMarkdown, formatValue } from '@speedpatrol/stats';
 import { fetchPullRequest } from './pr.js';
 
@@ -100,16 +108,20 @@ export async function compareCommand(options: {
     : options.head
       ? await side(loaded, store, options.head)
       : { label: 'working tree', dir: loaded.source };
-  const { comparison } = await abCompare({
-    loaded,
-    store,
-    base,
-    head,
-    only: options.only,
-    rounds: options.rounds,
-    iterations: options.iterations,
-    log,
-  });
-  if (options.markdown) await writeFile(options.markdown, `${comparisonMarkdown(comparison)}\n`);
-  return comparison;
+  try {
+    const { comparison } = await abCompare({
+      loaded,
+      store,
+      base,
+      head,
+      only: options.only,
+      rounds: options.rounds,
+      iterations: options.iterations,
+      log,
+    });
+    if (options.markdown) await writeFile(options.markdown, `${comparisonMarkdown(comparison)}\n`);
+    return comparison;
+  } finally {
+    await pruneCheckouts(loaded.source, store, { keep: [base.dir, head.dir], max: 2 });
+  }
 }

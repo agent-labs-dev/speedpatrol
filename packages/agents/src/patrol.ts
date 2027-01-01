@@ -11,7 +11,15 @@ import {
   type Store,
   tryGit,
 } from '@speedpatrol/core';
-import { abCompare, checkout, compareWithBaseline, measure, prepare, recordBaseline } from '@speedpatrol/probes';
+import {
+  abCompare,
+  checkout,
+  compareWithBaseline,
+  measure,
+  prepare,
+  pruneCheckouts,
+  recordBaseline,
+} from '@speedpatrol/probes';
 import { compareSamples } from '@speedpatrol/stats';
 import { loadMeasuredConfig } from './measured-config.js';
 import { publish, syncGithub } from './publish.js';
@@ -209,53 +217,60 @@ export async function cycle(options: CycleOptions): Promise<CycleResult> {
     options = { ...options, loaded: await loadConfig(loaded.dir) };
   }
   await store.setStatus({ role: 'runner', state: 'running', detail: `Measuring ${agents.patrol.pull}` });
-  let result: CycleResult;
+  let result: CycleResult | undefined;
   try {
-    result = await measureMain(options);
-    await store.setStatus({
-      role: 'runner',
-      state: 'done',
-      detail: cycleSummary(result),
-    });
-  } catch (error) {
-    await store.setStatus({ role: 'runner', state: 'failed', detail: (error as Error).message.split('\n')[0]! });
-    throw error;
-  }
-  if (agents.analyst.enabled) {
-    for (const regression of result.confirmed) {
-      const { outcome } = await runAnalyst({ loaded, store, regression, log });
-      if (outcome.stop !== 'done') throw new MeasureError(outcome.error);
-    }
-  } else {
-    // Without an analyst the regression is still filed, with the numbers alone.
-    for (const regression of result.confirmed) await store.saveRegression({ ...regression, status: 'filed' });
-  }
-  if (options.optimize !== false && !result.skipped && !result.refused && result.run) {
-    const optimizerLoaded = await loadMeasuredConfig(options.loaded, store, result.sha);
-    const optimizer = optimizerLoaded.config.agents.optimizer;
-    const targets = optimizer.enabled ? await pickTargets(optimizerLoaded, store, optimizer.maxPerCycle) : [];
-    for (const benchmark of targets) {
-      const { experiment } = await runOptimizer({
-        loaded: optimizerLoaded,
-        store,
-        benchmark,
-        baseSha: result.sha,
-        baseRun: result.run,
-        log,
+    try {
+      result = await measureMain(options);
+      await store.setStatus({
+        role: 'runner',
+        state: 'done',
+        detail: cycleSummary(result),
       });
-      log(
-        `experiment ${experiment.id} on ${benchmark.id}: ${experiment.status}${experiment.reason ? ` (${experiment.reason})` : ''}`,
-      );
-      if (experiment.status === 'failed') throw new MeasureError(experiment.reason);
+    } catch (error) {
+      await store.setStatus({ role: 'runner', state: 'failed', detail: (error as Error).message.split('\n')[0]! });
+      throw error;
     }
+    if (agents.analyst.enabled) {
+      for (const regression of result.confirmed) {
+        const { outcome } = await runAnalyst({ loaded, store, regression, log });
+        if (outcome.stop !== 'done') throw new MeasureError(outcome.error);
+      }
+    } else {
+      // Without an analyst the regression is still filed, with the numbers alone.
+      for (const regression of result.confirmed) await store.saveRegression({ ...regression, status: 'filed' });
+    }
+    if (options.optimize !== false && !result.skipped && !result.refused && result.run) {
+      const optimizerLoaded = await loadMeasuredConfig(options.loaded, store, result.sha);
+      const optimizer = optimizerLoaded.config.agents.optimizer;
+      const targets = optimizer.enabled ? await pickTargets(optimizerLoaded, store, optimizer.maxPerCycle) : [];
+      for (const benchmark of targets) {
+        const { experiment } = await runOptimizer({
+          loaded: optimizerLoaded,
+          store,
+          benchmark,
+          baseSha: result.sha,
+          baseRun: result.run,
+          log,
+        });
+        log(
+          `experiment ${experiment.id} on ${benchmark.id}: ${experiment.status}${experiment.reason ? ` (${experiment.reason})` : ''}`,
+        );
+        if (experiment.status === 'failed') throw new MeasureError(experiment.reason);
+      }
+    }
+    await syncGithub(loaded, store);
+    if (agents.github.enabled) {
+      const published = await publish(loaded, store, { log });
+      for (const url of [...published.issues, ...published.pullRequests]) log(`published ${url}`);
+      for (const error of published.errors) log(`publish failed: ${error}`);
+    }
+    return result;
+  } finally {
+    await pruneCheckouts(options.loaded.source, store, {
+      keep: [result?.sha, result?.comparison?.base.sha],
+      max: 2,
+    });
   }
-  await syncGithub(loaded, store);
-  if (agents.github.enabled) {
-    const published = await publish(loaded, store, { log });
-    for (const url of [...published.issues, ...published.pullRequests]) log(`published ${url}`);
-    for (const error of published.errors) log(`publish failed: ${error}`);
-  }
-  return result;
 }
 
 async function acquireLock(store: Store): Promise<() => Promise<void>> {
