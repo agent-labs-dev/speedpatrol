@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { mkdir, readdir, readFile, realpath, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, realpath, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
@@ -113,6 +113,9 @@ export async function compareWithBaseline(
 }
 
 let nextLeaseId = 0;
+let nextLockId = 0;
+const STALE_UNOWNED_LOCK_MS = 5_000;
+const inProcessLocks = new Map<string, Promise<void>>();
 
 function isPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -124,40 +127,119 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+function parseLockOwnerPid(text: string | undefined): number | undefined {
+  if (!text) return undefined;
+  const first = text.trim().split(':')[0] ?? '';
+  if (!/^\d+$/.test(first)) return undefined;
+  const pid = Number(first);
+  return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+}
+
+async function isLockStale(lockDir: string, ownerFile: string): Promise<boolean> {
+  const ownerText = await readFile(ownerFile, 'utf8').catch(() => undefined);
+  const ownerPid = parseLockOwnerPid(ownerText);
+  if (ownerPid !== undefined) return !isPidAlive(ownerPid);
+  const info = await stat(lockDir).catch(() => undefined);
+  if (!info) return false;
+  return Date.now() - info.mtimeMs > STALE_UNOWNED_LOCK_MS;
+}
+
+async function removeDirAtomically(root: string, dir: string, prefix: string): Promise<boolean> {
+  const trash = join(root, `${prefix}.${process.pid}.${++nextLockId}`);
+  try {
+    await rename(dir, trash);
+  } catch {
+    return false;
+  }
+  await rm(trash, { recursive: true, force: true }).catch(() => {});
+  return true;
+}
+
+async function reclaimStaleLock(root: string, lockDir: string, ownerFile: string): Promise<boolean> {
+  const reclaimDir = join(root, '.lock-reclaim');
+  const reclaimOwner = join(reclaimDir, 'owner');
+  const reclaimToken = `${process.pid}:${Date.now()}:${++nextLockId}`;
+  try {
+    await mkdir(reclaimDir);
+    const tmp = join(reclaimDir, `.owner.${process.pid}.${++nextLockId}`);
+    await writeFile(tmp, `${reclaimToken}\n`);
+    await rename(tmp, reclaimOwner);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      if (await isLockStale(reclaimDir, reclaimOwner)) {
+        await removeDirAtomically(root, reclaimDir, '.lock-reclaim-stale');
+      }
+      return false;
+    }
+    await removeDirAtomically(root, reclaimDir, '.lock-reclaim-err');
+    return false;
+  }
+  try {
+    if (!(await isLockStale(lockDir, ownerFile))) return false;
+    return await removeDirAtomically(root, lockDir, '.lock-stale');
+  } finally {
+    const current = await readFile(reclaimOwner, 'utf8').catch(() => undefined);
+    if (current?.trim() === reclaimToken) {
+      await removeDirAtomically(root, reclaimDir, '.lock-reclaim-done');
+    }
+  }
+}
+
+async function acquireProcessLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const previous = inProcessLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.then(() => current);
+  inProcessLocks.set(key, tail);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (inProcessLocks.get(key) === tail) inProcessLocks.delete(key);
+  }
+}
+
 async function withCheckoutCacheLock<T>(store: Store, fn: () => Promise<T>): Promise<T> {
   const root = store.workspacePath('checkouts');
   const lockDir = join(root, '.lock');
   const ownerFile = join(lockDir, 'owner');
   await mkdir(root, { recursive: true });
-  let acquired = false;
-  while (!acquired) {
-    try {
-      await mkdir(lockDir);
-      await writeFile(ownerFile, `${process.pid}\n`);
-      acquired = true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      const ownerText = await readFile(ownerFile, 'utf8').catch(() => undefined);
-      const ownerPid = ownerText ? Number(ownerText.trim()) : Number.NaN;
-      if (Number.isInteger(ownerPid) && !isPidAlive(ownerPid)) {
-        await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+  return await acquireProcessLock(lockDir, async () => {
+    const token = `${process.pid}:${Date.now()}:${++nextLockId}`;
+    let acquired = false;
+    while (!acquired) {
+      try {
+        await mkdir(lockDir);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        if (await isLockStale(lockDir, ownerFile)) {
+          if (await reclaimStaleLock(root, lockDir, ownerFile)) continue;
+        }
+        await delay(15);
         continue;
       }
-      if (ownerText === undefined) {
-        const info = await stat(lockDir).catch(() => undefined);
-        if (info && Date.now() - info.mtimeMs > 5_000) {
-          await rm(lockDir, { recursive: true, force: true }).catch(() => {});
-          continue;
-        }
+      const ownerTmp = join(lockDir, `.owner.${process.pid}.${++nextLockId}`);
+      try {
+        await writeFile(ownerTmp, `${token}\n`);
+        await rename(ownerTmp, ownerFile);
+      } catch (error) {
+        await removeDirAtomically(root, lockDir, '.lock-abort');
+        throw error;
       }
-      await delay(15);
+      acquired = true;
     }
-  }
-  try {
-    return await fn();
-  } finally {
-    await rm(lockDir, { recursive: true, force: true }).catch(() => {});
-  }
+    try {
+      return await fn();
+    } finally {
+      const current = await readFile(ownerFile, 'utf8').catch(() => undefined);
+      if (current?.trim() === token) {
+        await removeDirAtomically(root, lockDir, '.lock-release');
+      }
+    }
+  });
 }
 
 function checkoutEntryName(store: Store, dirOrName: string): string | undefined {
