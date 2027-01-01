@@ -13,7 +13,7 @@ import {
 } from '@speedpatrol/core';
 import {
   abCompare,
-  checkout,
+  checkoutLeased,
   compareWithBaseline,
   measure,
   prepare,
@@ -71,20 +71,24 @@ async function confirm(
   ];
   if (suspects.length === 0) return { benchmarks: [] };
   log(`confirming ${suspects.length} suspected regression(s) with an A/B run: ${suspects.join(', ')}`);
-  const base = await checkout(loaded.source, store, comparison.base.sha);
-  await prepare(loaded, base.dir, log);
-  const { comparison: confirmation } = await abCompare({
-    loaded,
-    store,
-    base: { label: comparison.base.sha.slice(0, 8), dir: base.dir },
-    head: { label: comparison.head.sha.slice(0, 8), dir },
-    only: suspects,
-    log,
-  });
-  const benchmarks = suspects.filter((id) =>
-    confirmation.metrics.some((m) => m.benchmark === id && m.primary && m.verdict === 'regression'),
-  );
-  return { confirmation, benchmarks };
+  const base = await checkoutLeased(loaded.source, store, comparison.base.sha);
+  try {
+    await prepare(loaded, base.dir, log);
+    const { comparison: confirmation } = await abCompare({
+      loaded,
+      store,
+      base: { label: comparison.base.sha.slice(0, 8), dir: base.dir },
+      head: { label: comparison.head.sha.slice(0, 8), dir },
+      only: suspects,
+      log,
+    });
+    const benchmarks = suspects.filter((id) =>
+      confirmation.metrics.some((m) => m.benchmark === id && m.primary && m.verdict === 'regression'),
+    );
+    return { confirmation, benchmarks };
+  } finally {
+    await base.release();
+  }
 }
 
 async function markFixed(store: Store, run: Run, loaded: LoadedConfig): Promise<Regression[]> {
@@ -126,66 +130,70 @@ export async function measureMain(options: CycleOptions): Promise<CycleResult> {
     log(`${patrol.pull} is still ${sha.slice(0, 10)}, measured before: skipping the measurement.`);
     return { sha, skipped: true, confirmed: [], fixed: [] };
   }
-  const tree = await checkout(options.loaded.source, store, sha);
-  // The benchmarks and the setup come from the measured commit, so a change to
-  // them lands with the code that needs it. The data stays in the primary store.
-  const loaded = { ...(await loadMeasuredConfig(options.loaded, store, sha)), source: tree.dir };
-  log(`measuring ${patrol.pull} at ${sha.slice(0, 10)}`);
-  await prepare(loaded, tree.dir, log);
-  const run = await measure({ loaded, store, source: tree.dir, purpose: 'baseline', log });
-  if (run.failed) throw new MeasureError(`The run failed: ${run.failed}`);
-  const baseline = await recordBaseline(store, run, {
-    thresholds: loaded.config.thresholds,
-    force: Boolean(options.forceBaseline),
-  });
-  // A refused run is still compared and confirmed, and its commit is not measured again.
-  const refused = 'refused' in baseline ? baseline.refused : undefined;
-  if (refused) log(`Not recorded as a baseline: ${refused}`);
-  const compared = await compareWithBaseline(loaded, store, run);
-  const confirmed: Regression[] = [];
-  let comparison: Comparison | undefined;
-  let comparisonSkipped: string | undefined;
-  if ('comparison' in compared) {
-    comparison = compared.comparison;
-    log(`against ${comparison.base.sha.slice(0, 10)}: ${comparison.verdict}`);
-    const { confirmation, benchmarks } = await confirm(loaded, store, comparison, tree.dir, log);
-    const open = await store.listRegressions();
-    for (const id of benchmarks) {
-      const metric = confirmation!.metrics.find((m) => m.benchmark === id && m.primary)!;
-      const fingerprint = `${id}:${metric.metric}`;
-      if (open.some((r) => r.fingerprint === fingerprint && (r.status === 'open' || r.status === 'filed'))) continue;
-      const now = new Date().toISOString();
-      const regression: Regression = {
-        id: newId(),
-        fingerprint,
-        benchmark: id,
-        metric: metric.metric,
-        status: 'open',
-        createdAt: now,
-        updatedAt: now,
-        goodSha: comparison.base.sha,
-        badSha: sha,
-        comparisonId: confirmation!.id,
-        deltaPct: metric.deltaPct,
-        title: `${id} ${metric.metric} ${(metric.deltaPct * 100).toFixed(1)}% slower`,
-      };
-      await store.saveRegression(regression);
-      confirmed.push(regression);
+  const tree = await checkoutLeased(options.loaded.source, store, sha);
+  try {
+    // The benchmarks and the setup come from the measured commit, so a change to
+    // them lands with the code that needs it. The data stays in the primary store.
+    const loaded = { ...(await loadMeasuredConfig(options.loaded, store, sha)), source: tree.dir };
+    log(`measuring ${patrol.pull} at ${sha.slice(0, 10)}`);
+    await prepare(loaded, tree.dir, log);
+    const run = await measure({ loaded, store, source: tree.dir, purpose: 'baseline', log });
+    if (run.failed) throw new MeasureError(`The run failed: ${run.failed}`);
+    const baseline = await recordBaseline(store, run, {
+      thresholds: loaded.config.thresholds,
+      force: Boolean(options.forceBaseline),
+    });
+    // A refused run is still compared and confirmed, and its commit is not measured again.
+    const refused = 'refused' in baseline ? baseline.refused : undefined;
+    if (refused) log(`Not recorded as a baseline: ${refused}`);
+    const compared = await compareWithBaseline(loaded, store, run);
+    const confirmed: Regression[] = [];
+    let comparison: Comparison | undefined;
+    let comparisonSkipped: string | undefined;
+    if ('comparison' in compared) {
+      comparison = compared.comparison;
+      log(`against ${comparison.base.sha.slice(0, 10)}: ${comparison.verdict}`);
+      const { confirmation, benchmarks } = await confirm(loaded, store, comparison, tree.dir, log);
+      const open = await store.listRegressions();
+      for (const id of benchmarks) {
+        const metric = confirmation!.metrics.find((m) => m.benchmark === id && m.primary)!;
+        const fingerprint = `${id}:${metric.metric}`;
+        if (open.some((r) => r.fingerprint === fingerprint && (r.status === 'open' || r.status === 'filed'))) continue;
+        const now = new Date().toISOString();
+        const regression: Regression = {
+          id: newId(),
+          fingerprint,
+          benchmark: id,
+          metric: metric.metric,
+          status: 'open',
+          createdAt: now,
+          updatedAt: now,
+          goodSha: comparison.base.sha,
+          badSha: sha,
+          comparisonId: confirmation!.id,
+          deltaPct: metric.deltaPct,
+          title: `${id} ${metric.metric} ${(metric.deltaPct * 100).toFixed(1)}% slower`,
+        };
+        await store.saveRegression(regression);
+        confirmed.push(regression);
+      }
+    } else {
+      comparisonSkipped = compared.skipped;
+      log(compared.skipped);
     }
-  } else {
-    comparisonSkipped = compared.skipped;
-    log(compared.skipped);
+    // A refused run is too noisy or loaded to prove a regression gone.
+    const fixed = refused ? [] : await markFixed(store, run, loaded);
+    await store.savePatrolState({
+      ...state,
+      lastSha: sha,
+      lastRunId: run.id,
+      lastCycleAt: new Date().toISOString(),
+      cycles: state.cycles + 1,
+    });
+    return { sha, skipped: false, run, comparison, comparisonSkipped, refused, confirmed, fixed };
+  } finally {
+    await tree.release();
   }
-  // A refused run is too noisy or loaded to prove a regression gone.
-  const fixed = refused ? [] : await markFixed(store, run, loaded);
-  await store.savePatrolState({
-    ...state,
-    lastSha: sha,
-    lastRunId: run.id,
-    lastCycleAt: new Date().toISOString(),
-    cycles: state.cycles + 1,
-  });
-  return { sha, skipped: false, run, comparison, comparisonSkipped, refused, confirmed, fixed };
 }
 
 /** Picks optimizer targets: critical first, then the least-tried benchmarks. */

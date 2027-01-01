@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
-import { mkdir, readdir, realpath, rm, stat, utimes } from 'node:fs/promises';
-import { basename, join, resolve } from 'node:path';
+import { mkdir, readdir, realpath, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
 import {
   type BaselineEntry,
   type Comparison,
@@ -111,6 +111,80 @@ export async function compareWithBaseline(
   return { comparison };
 }
 
+let nextLeaseId = 0;
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+function checkoutEntryName(store: Store, dirOrName: string): string | undefined {
+  const root = resolve(store.workspacePath('checkouts'));
+  const resolved = resolve(dirOrName);
+  if (dirname(resolved) === root) {
+    const name = basename(resolved);
+    return name.startsWith('.') ? undefined : name;
+  }
+  if (!dirOrName.includes('/') && !dirOrName.includes('\\') && !dirOrName.startsWith('.')) {
+    return dirOrName.length > 12 ? dirOrName.slice(0, 12) : dirOrName;
+  }
+  return undefined;
+}
+
+/**
+ * Marks one or more cached checkouts as actively used by this process so
+ * concurrent `pruneCheckouts()` calls (in this process or another) do not
+ * delete them until `release()` runs.
+ */
+async function leaseCheckout(store: Store, ...dirs: Array<string | undefined>): Promise<() => Promise<void>> {
+  const names = new Set<string>();
+  for (const dir of dirs) {
+    if (!dir) continue;
+    const name = checkoutEntryName(store, dir);
+    if (name) names.add(name);
+  }
+  if (names.size === 0) return async () => {};
+  const leaseDir = store.workspacePath('checkouts', '.leases');
+  await mkdir(leaseDir, { recursive: true });
+  const files: string[] = [];
+  for (const name of names) {
+    const file = join(leaseDir, `${name}.${process.pid}.${++nextLeaseId}.lease`);
+    await writeFile(file, `${process.pid}\n`);
+    files.push(file);
+  }
+  let released = false;
+  return async () => {
+    if (released) return;
+    released = true;
+    await Promise.all(files.map((file) => rm(file, { force: true })));
+  };
+}
+
+async function activeLeasedCheckouts(store: Store): Promise<Set<string>> {
+  const leaseDir = store.workspacePath('checkouts', '.leases');
+  const active = new Set<string>();
+  if (!existsSync(leaseDir)) return active;
+  const entries = await readdir(leaseDir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const match = /^([^.]+)\.(\d+)\.(\d+)\.lease$/.exec(entry.name);
+    if (!match) continue;
+    const name = match[1]!;
+    const pid = Number(match[2]);
+    if (isPidAlive(pid)) {
+      active.add(name);
+    } else {
+      await rm(join(leaseDir, entry.name), { force: true });
+    }
+  }
+  return active;
+}
+
 /**
  * A detached worktree of `ref`, so a ref can be measured next to the working
  * checkout. Speedpatrol keeps them in the profile's external cache and reuses one per sha.
@@ -119,24 +193,51 @@ export async function checkout(repo: string, store: Store, ref: string): Promise
   const sha = await tryGit(repo, ['rev-parse', '--verify', `${ref}^{commit}`]);
   if (!sha) throw new MeasureError(`Unknown git ref: ${ref}`);
   const dir = store.workspacePath('checkouts', sha.slice(0, 12));
-  if (existsSync(dir)) {
-    const currentCommon = await tryGit(repo, ['rev-parse', '--git-common-dir']);
-    const cachedCommon = await tryGit(dir, ['rev-parse', '--git-common-dir']);
-    const cachedHead = await tryGit(dir, ['rev-parse', 'HEAD']);
-    const sameRepository =
-      currentCommon &&
-      cachedCommon &&
-      (await realpath(resolve(repo, currentCommon))) === (await realpath(resolve(dir, cachedCommon)));
-    if (!sameRepository || cachedHead !== sha) await removeCheckout(repo, dir);
+  const release = await leaseCheckout(store, dir);
+  try {
+    if (existsSync(dir)) {
+      const currentCommon = await tryGit(repo, ['rev-parse', '--git-common-dir']);
+      const cachedCommon = await tryGit(dir, ['rev-parse', '--git-common-dir']);
+      const cachedHead = await tryGit(dir, ['rev-parse', 'HEAD']);
+      const sameRepository =
+        currentCommon &&
+        cachedCommon &&
+        (await realpath(resolve(repo, currentCommon))) === (await realpath(resolve(dir, cachedCommon)));
+      if (!sameRepository || cachedHead !== sha) await removeCheckout(repo, dir);
+    }
+    if (!existsSync(dir)) {
+      await mkdir(store.workspacePath('checkouts'), { recursive: true });
+      await git(repo, ['worktree', 'add', '--detach', '--force', dir, sha]);
+    } else {
+      const now = new Date();
+      await utimes(dir, now, now).catch(() => {});
+    }
+    return { dir, sha };
+  } finally {
+    await release();
   }
-  if (!existsSync(dir)) {
-    await mkdir(store.workspacePath('checkouts'), { recursive: true });
-    await git(repo, ['worktree', 'add', '--detach', '--force', dir, sha]);
-  } else {
-    const now = new Date();
-    await utimes(dir, now, now).catch(() => {});
+}
+
+/**
+ * Checks out a ref and holds an active checkout lease before returning so
+ * concurrent callers cannot prune the worktree while it is in use.
+ */
+export async function checkoutLeased(
+  repo: string,
+  store: Store,
+  ref: string,
+): Promise<{ dir: string; sha: string; release: () => Promise<void> }> {
+  const sha = await tryGit(repo, ['rev-parse', '--verify', `${ref}^{commit}`]);
+  if (!sha) throw new MeasureError(`Unknown git ref: ${ref}`);
+  const dir = store.workspacePath('checkouts', sha.slice(0, 12));
+  const release = await leaseCheckout(store, dir);
+  try {
+    const result = await checkout(repo, store, sha);
+    return { ...result, release };
+  } catch (error) {
+    await release();
+    throw error;
   }
-  return { dir, sha };
 }
 
 export async function removeCheckout(repo: string, dir: string): Promise<void> {
@@ -147,7 +248,8 @@ export async function removeCheckout(repo: string, dir: string): Promise<void> {
 
 /**
  * Removes older cached detached checkouts under `checkouts/`, keeping every
- * entry named in `keep` plus the most recently used checkouts up to `max`.
+ * entry named in `keep`, every checkout with a live process lease, and the
+ * most recently used checkouts up to `max`.
  */
 export async function pruneCheckouts(
   repo: string,
@@ -156,7 +258,8 @@ export async function pruneCheckouts(
 ): Promise<string[]> {
   const root = store.workspacePath('checkouts');
   if (!existsSync(root)) return [];
-  const keep = new Set<string>();
+  const active = await activeLeasedCheckouts(store);
+  const keep = new Set<string>(active);
   for (const item of options.keep ?? []) {
     if (!item) continue;
     const base = basename(item);
@@ -168,7 +271,7 @@ export async function pruneCheckouts(
   const candidates: Array<{ name: string; dir: string; mtimeMs: number }> = [];
   let kept = 0;
   for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
     const dir = join(root, entry.name);
     if (keep.has(entry.name)) {
       kept++;
@@ -181,6 +284,8 @@ export async function pruneCheckouts(
   const spare = Math.max(0, max - kept);
   const removed: string[] = [];
   for (const item of candidates.slice(spare)) {
+    const currentActive = await activeLeasedCheckouts(store);
+    if (currentActive.has(item.name)) continue;
     await removeCheckout(repo, item.dir);
     removed.push(item.dir);
   }
@@ -207,36 +312,41 @@ export async function abCompare(options: AbOptions): Promise<{ comparison: Compa
   const rounds = options.rounds ?? loaded.config.defaults.rounds;
   const base = { ...options.base, dir: resolve(options.base.dir) };
   const head = { ...options.head, dir: resolve(options.head.dir) };
-  for (const side of [base, head]) {
-    log(`prepare ${side.label} (${side.dir})`);
-    await prepare(loaded, side.dir, log);
-  }
-  const baseRuns: Run[] = [];
-  const headRuns: Run[] = [];
-  for (let round = 0; round < rounds; round++) {
-    const order = round % 2 === 0 ? [base, head] : [head, base];
-    for (const side of order) {
-      log(`round ${round + 1}/${rounds}: ${side.label}`);
-      const run = await measure({
-        ...options,
-        source: side.dir,
-        purpose: 'compare',
-        profile: options.profile !== false && round === 0,
-      });
-      if (run.failed) throw new MeasureError(`${side.label}: ${run.failed}`);
-      (side === base ? baseRuns : headRuns).push(run);
+  const release = await leaseCheckout(store, base.dir, head.dir);
+  try {
+    for (const side of [base, head]) {
+      log(`prepare ${side.label} (${side.dir})`);
+      await prepare(loaded, side.dir, log);
     }
+    const baseRuns: Run[] = [];
+    const headRuns: Run[] = [];
+    for (let round = 0; round < rounds; round++) {
+      const order = round % 2 === 0 ? [base, head] : [head, base];
+      for (const side of order) {
+        log(`round ${round + 1}/${rounds}: ${side.label}`);
+        const run = await measure({
+          ...options,
+          source: side.dir,
+          purpose: 'compare',
+          profile: options.profile !== false && round === 0,
+        });
+        if (run.failed) throw new MeasureError(`${side.label}: ${run.failed}`);
+        (side === base ? baseRuns : headRuns).push(run);
+      }
+    }
+    const incomparable = await changedBenchmarks(loaded, base.dir, head.dir, options.only, [store.root]);
+    const comparison = compareRuns(baseRuns, headRuns, {
+      mode: 'ab',
+      thresholds: loaded.config.thresholds,
+      baseLabel: base.label,
+      headLabel: head.label,
+      incomparable,
+    });
+    await store.saveComparison(comparison);
+    return { comparison, runs: [...baseRuns, ...headRuns] };
+  } finally {
+    await release();
   }
-  const incomparable = await changedBenchmarks(loaded, base.dir, head.dir, options.only, [store.root]);
-  const comparison = compareRuns(baseRuns, headRuns, {
-    mode: 'ab',
-    thresholds: loaded.config.thresholds,
-    baseLabel: base.label,
-    headLabel: head.label,
-    incomparable,
-  });
-  await store.saveComparison(comparison);
-  return { comparison, runs: [...baseRuns, ...headRuns] };
 }
 
 export function profilePath(store: Store, relativePath: string): string {

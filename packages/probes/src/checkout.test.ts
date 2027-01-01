@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { join, relative } from 'node:path';
 import { Store } from '@speedpatrol/core';
 import { expect, test, vi } from 'vitest';
-import { checkout, pruneCheckouts, removeCheckout } from './compare.js';
+import { checkout, checkoutLeased, pruneCheckouts, removeCheckout } from './compare.js';
 
 test('measured source copies live outside the repository and remain reusable', async () => {
   const scratch = join(homedir(), '.cache', 'agent-scratch');
@@ -109,6 +109,67 @@ test('pruneCheckouts removes older cached worktrees while keeping pinned and new
     expect(listed).not.toContain(c3.dir);
     expect(listed).toContain(c2.dir);
     expect(listed).toContain(c4.dir);
+  } finally {
+    vi.unstubAllEnvs();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('pruneCheckouts respects live checkout leases and cleans stale dead-PID leases', async () => {
+  const scratch = join(homedir(), '.cache', 'agent-scratch');
+  await mkdir(scratch, { recursive: true });
+  const root = await mkdtemp(join(scratch, 'speedpatrol-leases-'));
+  const repo = join(root, 'repo');
+  try {
+    await mkdir(repo);
+    execFileSync('git', ['init', '-q', repo]);
+    const commit = async (name: string) => {
+      await writeFile(join(repo, 'step.txt'), `${name}\n`);
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync(
+        'git',
+        [
+          '-c',
+          'user.name=Test',
+          '-c',
+          'user.email=test@example.com',
+          '-c',
+          'commit.gpgsign=false',
+          'commit',
+          '-qm',
+          name,
+        ],
+        { cwd: repo },
+      );
+      return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+    };
+    const sha1 = await commit('one');
+    const sha2 = await commit('two');
+    const sha3 = await commit('three');
+
+    vi.stubEnv('XDG_CACHE_HOME', join(root, 'cache'));
+    const store = new Store(join(repo, '.speedpatrol'));
+    const leased = await checkoutLeased(repo, store, sha1);
+    const c2 = await checkout(repo, store, sha2);
+    const c3 = await checkout(repo, store, sha3);
+
+    // Write a stale lease file for an already-exited PID on c2; pruning must clean it and prune c2.
+    const deadPid = execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], {
+      encoding: 'utf8',
+    }).trim();
+    const staleLease = store.workspacePath('checkouts', '.leases', `${sha2.slice(0, 12)}.${deadPid}.1.lease`);
+    await writeFile(staleLease, `${deadPid}\n`);
+
+    const removedWhileLeased = await pruneCheckouts(repo, store, { keep: [sha3], max: 1 });
+    expect(removedWhileLeased).toEqual([c2.dir]);
+    expect(existsSync(leased.dir)).toBe(true);
+    expect(existsSync(c3.dir)).toBe(true);
+    expect(existsSync(staleLease)).toBe(false);
+
+    await leased.release();
+    const removedAfterRelease = await pruneCheckouts(repo, store, { keep: [sha3], max: 1 });
+    expect(removedAfterRelease).toEqual([leased.dir]);
+    expect(existsSync(leased.dir)).toBe(false);
   } finally {
     vi.unstubAllEnvs();
     await rm(root, { recursive: true, force: true });

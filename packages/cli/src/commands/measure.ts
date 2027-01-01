@@ -12,7 +12,7 @@ import {
 } from '@speedpatrol/core';
 import {
   abCompare,
-  checkout,
+  checkoutLeased,
   compareWithBaseline,
   measure,
   prepare,
@@ -73,14 +73,18 @@ export async function runCommand(options: {
 }
 
 /** A directory is a checkout; anything else is a git ref, checked out on the side. */
-async function side(loaded: LoadedConfig, store: Store, value: string): Promise<{ label: string; dir: string }> {
+async function side(
+  loaded: LoadedConfig,
+  store: Store,
+  value: string,
+): Promise<{ label: string; dir: string; release: () => Promise<void> }> {
   const asPath = resolve(value);
   if (existsSync(asPath) && statSync(asPath).isDirectory()) {
     const branch = await tryGit(asPath, ['rev-parse', '--abbrev-ref', 'HEAD']);
-    return { label: branch && branch !== 'HEAD' ? branch : value, dir: asPath };
+    return { label: branch && branch !== 'HEAD' ? branch : value, dir: asPath, release: async () => {} };
   }
-  const tree = await checkout(loaded.source, store, value);
-  return { label: value, dir: tree.dir };
+  const tree = await checkoutLeased(loaded.source, store, value);
+  return { label: value, dir: tree.dir, release: tree.release };
 }
 
 export async function compareCommand(options: {
@@ -102,13 +106,15 @@ export async function compareCommand(options: {
     options.pr !== undefined
       ? await fetchPullRequest(loaded.source, options.pr, { fetchBase: options.base === undefined })
       : undefined;
-  const base = await side(loaded, store, options.base ?? pr?.base ?? loaded.config.agents.patrol.pull);
-  const head = pr
-    ? { ...(await side(loaded, store, pr.head)), label: `#${pr.number}` }
-    : options.head
-      ? await side(loaded, store, options.head)
-      : { label: 'working tree', dir: loaded.source };
+  let base: { label: string; dir: string; release: () => Promise<void> } | undefined;
+  let head: { label: string; dir: string; release: () => Promise<void> } | undefined;
   try {
+    base = await side(loaded, store, options.base ?? pr?.base ?? loaded.config.agents.patrol.pull);
+    head = pr
+      ? { ...(await side(loaded, store, pr.head)), label: `#${pr.number}` }
+      : options.head
+        ? await side(loaded, store, options.head)
+        : { label: 'working tree', dir: loaded.source, release: async () => {} };
     const { comparison } = await abCompare({
       loaded,
       store,
@@ -122,6 +128,7 @@ export async function compareCommand(options: {
     if (options.markdown) await writeFile(options.markdown, `${comparisonMarkdown(comparison)}\n`);
     return comparison;
   } finally {
-    await pruneCheckouts(loaded.source, store, { keep: [base.dir, head.dir], max: 2 });
+    await Promise.all([base?.release(), head?.release()]);
+    await pruneCheckouts(loaded.source, store, { keep: [base?.dir, head?.dir], max: 2 });
   }
 }

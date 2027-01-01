@@ -13,7 +13,7 @@ import {
   type Store,
   tryGit,
 } from '@speedpatrol/core';
-import { abCompare, checkout, prepare, removeCheckout, runTimed } from '@speedpatrol/probes';
+import { abCompare, checkoutLeased, prepare, removeCheckout, runTimed } from '@speedpatrol/probes';
 import { comparisonMarkdown, formatPct } from '@speedpatrol/stats';
 import { loadMeasuredConfig } from '../measured-config.js';
 import { runRole } from '../session.js';
@@ -185,9 +185,12 @@ export async function runOptimizer(options: {
     return { experiment };
   }
   const loaded = await loadMeasuredConfig(sourceLoaded, store, options.baseSha);
-  const base = await checkout(sourceLoaded.source, store, options.baseSha);
+  const base = await checkoutLeased(sourceLoaded.source, store, options.baseSha);
   const benchmark = loaded.benchmarks.find((item) => item.id === options.benchmark.id);
-  if (!benchmark) throw new ConfigError(`Benchmark ${options.benchmark.id} is absent from the measured policy.`);
+  if (!benchmark) {
+    await base.release();
+    throw new ConfigError(`Benchmark ${options.benchmark.id} is absent from the measured policy.`);
+  }
   const config = loaded.config.agents.optimizer;
   const protectedPaths = new Set(loaded.benchmarks.flatMap((item) => item.protectedPaths));
   const id = newId();
@@ -452,6 +455,7 @@ export async function runOptimizer(options: {
     await save({ status: 'failed', reason: (error as Error).message });
     return { experiment };
   } finally {
+    await base.release();
     for (const dir of [verificationDir, verificationBaseDir]) {
       if (existsSync(dir)) await removeCheckout(loaded.source, dir);
     }
