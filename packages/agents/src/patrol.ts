@@ -11,7 +11,15 @@ import {
   type Store,
   tryGit,
 } from '@speedpatrol/core';
-import { abCompare, checkout, compareWithBaseline, measure, prepare, recordBaseline } from '@speedpatrol/probes';
+import {
+  abCompare,
+  checkoutLeased,
+  compareWithBaseline,
+  measure,
+  prepare,
+  pruneCheckouts,
+  recordBaseline,
+} from '@speedpatrol/probes';
 import { compareSamples } from '@speedpatrol/stats';
 import { loadMeasuredConfig } from './measured-config.js';
 import { publish, syncGithub } from './publish.js';
@@ -63,20 +71,24 @@ async function confirm(
   ];
   if (suspects.length === 0) return { benchmarks: [] };
   log(`confirming ${suspects.length} suspected regression(s) with an A/B run: ${suspects.join(', ')}`);
-  const base = await checkout(loaded.source, store, comparison.base.sha);
-  await prepare(loaded, base.dir, log);
-  const { comparison: confirmation } = await abCompare({
-    loaded,
-    store,
-    base: { label: comparison.base.sha.slice(0, 8), dir: base.dir },
-    head: { label: comparison.head.sha.slice(0, 8), dir },
-    only: suspects,
-    log,
-  });
-  const benchmarks = suspects.filter((id) =>
-    confirmation.metrics.some((m) => m.benchmark === id && m.primary && m.verdict === 'regression'),
-  );
-  return { confirmation, benchmarks };
+  const base = await checkoutLeased(loaded.source, store, comparison.base.sha);
+  try {
+    await prepare(loaded, base.dir, log);
+    const { comparison: confirmation } = await abCompare({
+      loaded,
+      store,
+      base: { label: comparison.base.sha.slice(0, 8), dir: base.dir },
+      head: { label: comparison.head.sha.slice(0, 8), dir },
+      only: suspects,
+      log,
+    });
+    const benchmarks = suspects.filter((id) =>
+      confirmation.metrics.some((m) => m.benchmark === id && m.primary && m.verdict === 'regression'),
+    );
+    return { confirmation, benchmarks };
+  } finally {
+    await base.release();
+  }
 }
 
 async function markFixed(store: Store, run: Run, loaded: LoadedConfig): Promise<Regression[]> {
@@ -118,66 +130,70 @@ export async function measureMain(options: CycleOptions): Promise<CycleResult> {
     log(`${patrol.pull} is still ${sha.slice(0, 10)}, measured before: skipping the measurement.`);
     return { sha, skipped: true, confirmed: [], fixed: [] };
   }
-  const tree = await checkout(options.loaded.source, store, sha);
-  // The benchmarks and the setup come from the measured commit, so a change to
-  // them lands with the code that needs it. The data stays in the primary store.
-  const loaded = { ...(await loadMeasuredConfig(options.loaded, store, sha)), source: tree.dir };
-  log(`measuring ${patrol.pull} at ${sha.slice(0, 10)}`);
-  await prepare(loaded, tree.dir, log);
-  const run = await measure({ loaded, store, source: tree.dir, purpose: 'baseline', log });
-  if (run.failed) throw new MeasureError(`The run failed: ${run.failed}`);
-  const baseline = await recordBaseline(store, run, {
-    thresholds: loaded.config.thresholds,
-    force: Boolean(options.forceBaseline),
-  });
-  // A refused run is still compared and confirmed, and its commit is not measured again.
-  const refused = 'refused' in baseline ? baseline.refused : undefined;
-  if (refused) log(`Not recorded as a baseline: ${refused}`);
-  const compared = await compareWithBaseline(loaded, store, run);
-  const confirmed: Regression[] = [];
-  let comparison: Comparison | undefined;
-  let comparisonSkipped: string | undefined;
-  if ('comparison' in compared) {
-    comparison = compared.comparison;
-    log(`against ${comparison.base.sha.slice(0, 10)}: ${comparison.verdict}`);
-    const { confirmation, benchmarks } = await confirm(loaded, store, comparison, tree.dir, log);
-    const open = await store.listRegressions();
-    for (const id of benchmarks) {
-      const metric = confirmation!.metrics.find((m) => m.benchmark === id && m.primary)!;
-      const fingerprint = `${id}:${metric.metric}`;
-      if (open.some((r) => r.fingerprint === fingerprint && (r.status === 'open' || r.status === 'filed'))) continue;
-      const now = new Date().toISOString();
-      const regression: Regression = {
-        id: newId(),
-        fingerprint,
-        benchmark: id,
-        metric: metric.metric,
-        status: 'open',
-        createdAt: now,
-        updatedAt: now,
-        goodSha: comparison.base.sha,
-        badSha: sha,
-        comparisonId: confirmation!.id,
-        deltaPct: metric.deltaPct,
-        title: `${id} ${metric.metric} ${(metric.deltaPct * 100).toFixed(1)}% slower`,
-      };
-      await store.saveRegression(regression);
-      confirmed.push(regression);
+  const tree = await checkoutLeased(options.loaded.source, store, sha);
+  try {
+    // The benchmarks and the setup come from the measured commit, so a change to
+    // them lands with the code that needs it. The data stays in the primary store.
+    const loaded = { ...(await loadMeasuredConfig(options.loaded, store, sha)), source: tree.dir };
+    log(`measuring ${patrol.pull} at ${sha.slice(0, 10)}`);
+    await prepare(loaded, tree.dir, log);
+    const run = await measure({ loaded, store, source: tree.dir, purpose: 'baseline', log });
+    if (run.failed) throw new MeasureError(`The run failed: ${run.failed}`);
+    const baseline = await recordBaseline(store, run, {
+      thresholds: loaded.config.thresholds,
+      force: Boolean(options.forceBaseline),
+    });
+    // A refused run is still compared and confirmed, and its commit is not measured again.
+    const refused = 'refused' in baseline ? baseline.refused : undefined;
+    if (refused) log(`Not recorded as a baseline: ${refused}`);
+    const compared = await compareWithBaseline(loaded, store, run);
+    const confirmed: Regression[] = [];
+    let comparison: Comparison | undefined;
+    let comparisonSkipped: string | undefined;
+    if ('comparison' in compared) {
+      comparison = compared.comparison;
+      log(`against ${comparison.base.sha.slice(0, 10)}: ${comparison.verdict}`);
+      const { confirmation, benchmarks } = await confirm(loaded, store, comparison, tree.dir, log);
+      const open = await store.listRegressions();
+      for (const id of benchmarks) {
+        const metric = confirmation!.metrics.find((m) => m.benchmark === id && m.primary)!;
+        const fingerprint = `${id}:${metric.metric}`;
+        if (open.some((r) => r.fingerprint === fingerprint && (r.status === 'open' || r.status === 'filed'))) continue;
+        const now = new Date().toISOString();
+        const regression: Regression = {
+          id: newId(),
+          fingerprint,
+          benchmark: id,
+          metric: metric.metric,
+          status: 'open',
+          createdAt: now,
+          updatedAt: now,
+          goodSha: comparison.base.sha,
+          badSha: sha,
+          comparisonId: confirmation!.id,
+          deltaPct: metric.deltaPct,
+          title: `${id} ${metric.metric} ${(metric.deltaPct * 100).toFixed(1)}% slower`,
+        };
+        await store.saveRegression(regression);
+        confirmed.push(regression);
+      }
+    } else {
+      comparisonSkipped = compared.skipped;
+      log(compared.skipped);
     }
-  } else {
-    comparisonSkipped = compared.skipped;
-    log(compared.skipped);
+    // A refused run is too noisy or loaded to prove a regression gone.
+    const fixed = refused ? [] : await markFixed(store, run, loaded);
+    await store.savePatrolState({
+      ...state,
+      lastSha: sha,
+      lastRunId: run.id,
+      lastCycleAt: new Date().toISOString(),
+      cycles: state.cycles + 1,
+    });
+    return { sha, skipped: false, run, comparison, comparisonSkipped, refused, confirmed, fixed };
+  } finally {
+    await tree.release();
   }
-  // A refused run is too noisy or loaded to prove a regression gone.
-  const fixed = refused ? [] : await markFixed(store, run, loaded);
-  await store.savePatrolState({
-    ...state,
-    lastSha: sha,
-    lastRunId: run.id,
-    lastCycleAt: new Date().toISOString(),
-    cycles: state.cycles + 1,
-  });
-  return { sha, skipped: false, run, comparison, comparisonSkipped, refused, confirmed, fixed };
 }
 
 /** Picks optimizer targets: critical first, then the least-tried benchmarks. */
@@ -209,53 +225,60 @@ export async function cycle(options: CycleOptions): Promise<CycleResult> {
     options = { ...options, loaded: await loadConfig(loaded.dir) };
   }
   await store.setStatus({ role: 'runner', state: 'running', detail: `Measuring ${agents.patrol.pull}` });
-  let result: CycleResult;
+  let result: CycleResult | undefined;
   try {
-    result = await measureMain(options);
-    await store.setStatus({
-      role: 'runner',
-      state: 'done',
-      detail: cycleSummary(result),
-    });
-  } catch (error) {
-    await store.setStatus({ role: 'runner', state: 'failed', detail: (error as Error).message.split('\n')[0]! });
-    throw error;
-  }
-  if (agents.analyst.enabled) {
-    for (const regression of result.confirmed) {
-      const { outcome } = await runAnalyst({ loaded, store, regression, log });
-      if (outcome.stop !== 'done') throw new MeasureError(outcome.error);
-    }
-  } else {
-    // Without an analyst the regression is still filed, with the numbers alone.
-    for (const regression of result.confirmed) await store.saveRegression({ ...regression, status: 'filed' });
-  }
-  if (options.optimize !== false && !result.skipped && !result.refused && result.run) {
-    const optimizerLoaded = await loadMeasuredConfig(options.loaded, store, result.sha);
-    const optimizer = optimizerLoaded.config.agents.optimizer;
-    const targets = optimizer.enabled ? await pickTargets(optimizerLoaded, store, optimizer.maxPerCycle) : [];
-    for (const benchmark of targets) {
-      const { experiment } = await runOptimizer({
-        loaded: optimizerLoaded,
-        store,
-        benchmark,
-        baseSha: result.sha,
-        baseRun: result.run,
-        log,
+    try {
+      result = await measureMain(options);
+      await store.setStatus({
+        role: 'runner',
+        state: 'done',
+        detail: cycleSummary(result),
       });
-      log(
-        `experiment ${experiment.id} on ${benchmark.id}: ${experiment.status}${experiment.reason ? ` (${experiment.reason})` : ''}`,
-      );
-      if (experiment.status === 'failed') throw new MeasureError(experiment.reason);
+    } catch (error) {
+      await store.setStatus({ role: 'runner', state: 'failed', detail: (error as Error).message.split('\n')[0]! });
+      throw error;
     }
+    if (agents.analyst.enabled) {
+      for (const regression of result.confirmed) {
+        const { outcome } = await runAnalyst({ loaded, store, regression, log });
+        if (outcome.stop !== 'done') throw new MeasureError(outcome.error);
+      }
+    } else {
+      // Without an analyst the regression is still filed, with the numbers alone.
+      for (const regression of result.confirmed) await store.saveRegression({ ...regression, status: 'filed' });
+    }
+    if (options.optimize !== false && !result.skipped && !result.refused && result.run) {
+      const optimizerLoaded = await loadMeasuredConfig(options.loaded, store, result.sha);
+      const optimizer = optimizerLoaded.config.agents.optimizer;
+      const targets = optimizer.enabled ? await pickTargets(optimizerLoaded, store, optimizer.maxPerCycle) : [];
+      for (const benchmark of targets) {
+        const { experiment } = await runOptimizer({
+          loaded: optimizerLoaded,
+          store,
+          benchmark,
+          baseSha: result.sha,
+          baseRun: result.run,
+          log,
+        });
+        log(
+          `experiment ${experiment.id} on ${benchmark.id}: ${experiment.status}${experiment.reason ? ` (${experiment.reason})` : ''}`,
+        );
+        if (experiment.status === 'failed') throw new MeasureError(experiment.reason);
+      }
+    }
+    await syncGithub(loaded, store);
+    if (agents.github.enabled) {
+      const published = await publish(loaded, store, { log });
+      for (const url of [...published.issues, ...published.pullRequests]) log(`published ${url}`);
+      for (const error of published.errors) log(`publish failed: ${error}`);
+    }
+    return result;
+  } finally {
+    await pruneCheckouts(options.loaded.source, store, {
+      keep: [result?.sha, result?.comparison?.base.sha],
+      max: 2,
+    });
   }
-  await syncGithub(loaded, store);
-  if (agents.github.enabled) {
-    const published = await publish(loaded, store, { log });
-    for (const url of [...published.issues, ...published.pullRequests]) log(`published ${url}`);
-    for (const error of published.errors) log(`publish failed: ${error}`);
-  }
-  return result;
 }
 
 async function acquireLock(store: Store): Promise<() => Promise<void>> {

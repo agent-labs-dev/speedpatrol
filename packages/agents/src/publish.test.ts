@@ -1,8 +1,12 @@
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
-import type { Comparison, Experiment, MetricComparison } from '@speedpatrol/core';
+import { type Comparison, configSchema, type Experiment, type MetricComparison, Store } from '@speedpatrol/core';
 import { describe, expect, it } from 'vitest';
-import { ensureLabels, experimentBody, experimentTitle } from './publish.js';
+import { ensureLabels, experimentBody, experimentTitle, publish, syncGithub } from './publish.js';
 import { rejectionReason, subject } from './roles/optimizer.js';
 
 const exec = promisify(execFile);
@@ -139,5 +143,125 @@ describe('verification rejection reason', () => {
   it('explains an insufficient effect separately', () => {
     const target = { verdict: 'unchanged', deltaPct: -0.02, pValue: 0.001, ci: [-0.03, -0.01] } as MetricComparison;
     expect(rejectionReason(target, 0.05, 0.05)).toContain('did not meet the 5%');
+  });
+});
+
+describe('publish worktree cleanup', () => {
+  it('removes experiment worktree and branch after opening a PR, keeps them on failure, and cleans lingering published worktrees', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'speedpatrol-publish-cleanup-'));
+    const remote = join(root, 'remote.git');
+    const source = join(root, 'repo');
+    const fakeBin = join(root, 'bin');
+    const previousPath = process.env.PATH ?? '';
+    try {
+      await mkdir(source, { recursive: true });
+      await mkdir(fakeBin, { recursive: true });
+      execFileSync('git', ['init', '--bare', '-q', remote]);
+      execFileSync('git', ['init', '-q', source]);
+      execFileSync('git', ['remote', 'add', 'origin', remote], { cwd: source });
+      await writeFile(join(source, 'app.js'), 'export const fast = false;\n');
+      execFileSync('git', ['add', '.'], { cwd: source });
+      execFileSync(
+        'git',
+        [
+          '-c',
+          'user.name=Test',
+          '-c',
+          'user.email=test@example.com',
+          '-c',
+          'commit.gpgsign=false',
+          'commit',
+          '-qm',
+          'init',
+        ],
+        { cwd: source },
+      );
+      const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: source, encoding: 'utf8' }).trim();
+      execFileSync('git', ['push', '-q', '-u', 'origin', 'HEAD'], { cwd: source });
+
+      const ghScript = join(fakeBin, 'gh');
+      await writeFile(
+        ghScript,
+        `#!/bin/sh
+if [ "$1" = "label" ]; then exit 0; fi
+if [ "$1" = "pr" ] && [ "$2" = "create" ]; then
+  if [ "$FAKE_GH_FAIL" = "1" ]; then
+    echo "GitHub unavailable" >&2
+    exit 1
+  fi
+  echo "https://github.com/example/repo/pull/42"
+  exit 0
+fi
+exit 0
+`,
+      );
+      await chmod(ghScript, 0o755);
+      process.env.PATH = `${fakeBin}:${previousPath}`;
+
+      const store = new Store(join(source, '.speedpatrol'));
+      const loaded = {
+        dir: join(source, '.speedpatrol'),
+        file: join(source, '.speedpatrol', 'speedpatrol.yml'),
+        source,
+        benchmarks: [],
+        config: configSchema.parse({
+          project: { source: '.' },
+          agents: { github: { enabled: true } },
+        }),
+      };
+
+      const makeExperiment = (id: string, branch: string, status: Experiment['status']): Experiment => {
+        const worktree = join(root, `wt-${id}`);
+        execFileSync('git', ['worktree', 'add', '-q', '-b', branch, worktree, baseSha], { cwd: source });
+        return {
+          id,
+          status,
+          target: { benchmark: 'api.items', metric: 'total_ms' },
+          baseSha,
+          branch,
+          worktree,
+          deltaPct: -0.15,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          ...(status === 'published' ? { prUrl: 'https://github.com/example/repo/pull/9' } : {}),
+        };
+      };
+
+      // 1. Failed PR creation preserves worktree and local branch for retry.
+      const retryExp = makeExperiment('exp_retry', 'speedpatrol/retry', 'improved');
+      await store.saveExperiment(retryExp);
+      process.env.FAKE_GH_FAIL = '1';
+      const failed = await publish(loaded, store, { log: () => {} });
+      expect(failed.pullRequests).toEqual([]);
+      expect(failed.errors).toHaveLength(1);
+      expect(existsSync(retryExp.worktree)).toBe(true);
+      expect(execFileSync('git', ['branch', '--list', retryExp.branch], { cwd: source, encoding: 'utf8' })).toContain(
+        retryExp.branch,
+      );
+
+      // 2. Successful PR creation removes worktree and local branch immediately.
+      delete process.env.FAKE_GH_FAIL;
+      const ok = await publish(loaded, store, { log: () => {} });
+      expect(ok.pullRequests).toEqual(['https://github.com/example/repo/pull/42']);
+      expect(existsSync(retryExp.worktree)).toBe(false);
+      expect(execFileSync('git', ['branch', '--list', retryExp.branch], { cwd: source, encoding: 'utf8' }).trim()).toBe(
+        '',
+      );
+      expect((await store.listExperiments()).find((e) => e.id === retryExp.id)?.status).toBe('published');
+
+      // 3. syncGithub cleans up a lingering worktree/branch on an already-published experiment.
+      const legacy = makeExperiment('exp_legacy', 'speedpatrol/legacy', 'published');
+      await store.saveExperiment(legacy);
+      expect(existsSync(legacy.worktree)).toBe(true);
+      await syncGithub(loaded, store);
+      expect(existsSync(legacy.worktree)).toBe(false);
+      expect(execFileSync('git', ['branch', '--list', legacy.branch], { cwd: source, encoding: 'utf8' }).trim()).toBe(
+        '',
+      );
+    } finally {
+      delete process.env.FAKE_GH_FAIL;
+      process.env.PATH = previousPath;
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });
