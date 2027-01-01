@@ -186,285 +186,297 @@ export async function runOptimizer(options: {
   }
   const loaded = await loadMeasuredConfig(sourceLoaded, store, options.baseSha);
   const base = await checkoutLeased(sourceLoaded.source, store, options.baseSha);
-  const benchmark = loaded.benchmarks.find((item) => item.id === options.benchmark.id);
-  if (!benchmark) {
-    await base.release();
-    throw new ConfigError(`Benchmark ${options.benchmark.id} is absent from the measured policy.`);
-  }
-  const config = loaded.config.agents.optimizer;
-  const protectedPaths = new Set(loaded.benchmarks.flatMap((item) => item.protectedPaths));
-  const id = newId();
-  const branch = `speedpatrol/speedup-${benchmark.id.replace(/[^a-z0-9-]+/g, '-')}-${id.slice(-4)}`;
-  const worktree = store.workspacePath('worktrees', id);
-  const verificationDir = store.workspacePath('worktrees', `${id}-verify`);
-  const verificationBaseDir = store.workspacePath('worktrees', `${id}-verify-base`);
-  const now = () => new Date().toISOString();
-  let experiment: Experiment = {
-    id,
-    target: {
-      benchmark: benchmark.id,
-      metric: options.baseRun?.results.find((r) => r.benchmark === benchmark.id)?.primary ?? '',
-    },
-    status: 'proposed',
-    createdAt: now(),
-    updatedAt: now(),
-    branch,
-    worktree,
-    baseSha: options.baseSha,
-  };
-  const save = async (patch: Partial<Experiment>) => {
-    experiment = { ...experiment, ...patch, updatedAt: now() };
-    await store.saveExperiment(experiment);
-  };
-  const rawConfigFile = relative(loaded.source, `${loaded.dir}/speedpatrol.yml`);
-  const configInRepo = rawConfigFile !== '..' && !rawConfigFile.startsWith(`..${sep}`) && !isAbsolute(rawConfigFile);
-  const configFile = configInRepo ? normalizePolicyPath(rawConfigFile) : undefined;
-  const configDir = configInRepo ? normalizePolicyPath(relative(loaded.source, loaded.dir)) : undefined;
-  const configGuards = [
-    ...new Set(['.speedpatrol', ...(configDir ? [configDir] : []), ...(configFile ? [configFile] : [])]),
-  ];
-  if (
-    config.checks.length === 0 ||
-    config.allowedPaths.length === 0 ||
-    benchmark.measures.length === 0 ||
-    benchmark.measures.some((path) => !isValidPolicyPath(path)) ||
-    [...protectedPaths].some((path) => !isValidPolicyPath(path)) ||
-    config.allowedPaths.some(
-      (path) =>
-        !isValidPolicyPath(path) ||
-        !benchmark.measures.some((measured) => pathMatchesEntry(path, measured)) ||
-        [...protectedPaths].some((protectedPath) => pathMatchesEntry(path, protectedPath)) ||
-        configGuards.some((guard) => pathMatchesEntry(path, guard) || pathMatchesEntry(guard, path)),
-    )
-  ) {
-    await save({ status: 'rejected', reason: 'Optimizer checks and allowedPaths must be declared.' });
-    return { experiment };
-  }
-  await save({});
-  await git(loaded.source, ['worktree', 'add', '-b', branch, worktree, options.baseSha]);
-  const critical = loaded.benchmarks.filter((b) => b.critical && b.id !== benchmark.id).map((b) => b.id);
-  const guard = [benchmark.id, ...critical];
   try {
-    await prepare(loaded, worktree, log);
-    if (await git(worktree, ['diff', '--no-renames', '--name-only', 'HEAD'])) {
-      await save({ status: 'rejected', reason: 'Preparation modified tracked files before the optimizer started.' });
-      return { experiment };
+    const benchmark = loaded.benchmarks.find((item) => item.id === options.benchmark.id);
+    if (!benchmark) {
+      throw new ConfigError(`Benchmark ${options.benchmark.id} is absent from the measured policy.`);
     }
-    const deadline = Date.now() + config.timeoutMinutes * 60_000;
-    const remaining = () =>
-      `Working time remaining: ${Math.max(0, (deadline - Date.now()) / 60_000).toFixed(1)} minutes.`;
-    const policy = policyDescription(config.allowedPaths, config.checks, protectedPaths);
-    const target = () =>
-      `${policy}\n\n## Working budget\n${remaining()}\nSession limit: ${config.timeoutMinutes} minutes. Final A/B verification runs after finish.\n\n## Improvement requirements\n${JSON.stringify(loaded.config.thresholds)}\nOptimizer minimum improvement: ${(config.minImprovement * 100).toFixed(1)}%. The primary metric must also receive an improvement verdict.\n\n${targetDescription(benchmark, options.baseRun)}`;
-    let hypothesis: string | undefined;
-    let measurements = 0;
-    let emptyFinishRefused = false;
-    const tools = [
-      tool(
-        'get_target',
-        'The benchmark, primary metric, latest numbers, CPU hotspots, enforced policy (allowed paths, required checks, protected paths), improvement requirements and remaining working time.',
-        {},
-        [],
-        async () => ({ text: target() }),
-      ),
-      tool(
-        'check_policy',
-        'Read-only check of your current worktree edits against the enforced allowedPaths and untracked-file policy before running checks or measurement.',
-        {},
-        [],
-        async () => {
-          const violation = await worktreePolicyViolation(worktree, config.allowedPaths, protectedPaths, configGuards);
-          if (violation) {
-            return {
-              text: `Policy violation: ${violation}\nAllowed paths: ${config.allowedPaths.join(', ')}`,
-              summary: 'Policy violation detected.',
-            };
-          }
-          const changed = (await git(worktree, ['diff', '--no-renames', '--name-only', 'HEAD']))
-            .split('\n')
-            .filter(Boolean);
-          return {
-            text:
-              changed.length > 0
-                ? `Policy OK. Changed allowed paths: ${changed.join(', ')}`
-                : `Policy OK (no changes yet). Allowed paths: ${config.allowedPaths.join(', ')}`,
-            summary: 'Policy OK.',
-          };
-        },
-      ),
-      tool(
-        'measure_change',
-        'A/B measure your worktree against the base commit, for the target and the critical benchmarks. Checks path policy first and returns duration and remaining working time. Keep the machine idle while it runs.',
-        {},
-        [],
-        async () => {
-          const violation = await worktreePolicyViolation(worktree, config.allowedPaths, protectedPaths, configGuards);
-          if (violation) {
-            return {
-              text: `Refused to measure: ${violation}\nAllowed paths: ${config.allowedPaths.join(', ')}\nRevert disallowed changes or remove untracked files before measuring.`,
-              summary: 'Blocked by path policy.',
-            };
-          }
-          const started = Date.now();
-          const { comparison } = await abCompare({
-            loaded,
-            store,
-            base: { label: 'base', dir: base.dir },
-            head: { label: 'experiment', dir: worktree },
-            only: guard,
-            rounds: 1,
-            profile: false,
-            log,
-          });
-          measurements++;
-          return {
-            text: `${comparisonMarkdown(comparison)}\n\nA/B duration: ${((Date.now() - started) / 60_000).toFixed(1)} minutes. ${remaining()}\nFinish a promising candidate for full verification; revert unsuccessful edits and try another in-policy hypothesis while time remains.`,
-            summary: `Measured: ${comparison.verdict}.`,
-          };
-        },
-        { exclusive: true },
-      ),
-      tool('git_diff', 'Your changes so far.', {}, [], async () => ({
-        text: (await tryGit(worktree, ['diff', 'HEAD'])) || 'No changes yet.',
-      })),
-      tool(
-        'set_hypothesis',
-        'Record the hypothesis you are testing.',
-        { hypothesis: { type: 'string', description: 'One or two sentences.' } },
-        ['hypothesis'],
-        async (input) => {
-          hypothesis = optionalStr(input, 'hypothesis');
-          await save({ hypothesis });
-          return { text: 'Recorded.' };
-        },
-      ),
-      ...repoTools(worktree),
-      tool(
-        'finish',
-        'Finish with a title and the change.',
-        {
-          title: {
-            type: 'string',
-            description:
-              'What the code change does, in the imperative and under 60 characters, e.g. "batch the order lookups in loadOrders". No metric names or numbers: Speedpatrol adds the measured speed-up.',
-          },
-          summary: { type: 'string', description: 'What you changed and why it is faster, for the reviewer.' },
-        },
-        ['title', 'summary'],
-        async (input) => {
-          const summary = str(input, 'summary');
-          const clean = !(await tryGit(worktree, ['status', '--porcelain', '--untracked-files=all']));
-          if (clean && measurements === 0 && !emptyFinishRefused && deadline - Date.now() > 60_000) {
-            emptyFinishRefused = true;
-            return {
-              text: `Refused to finish yet: no in-policy candidate has been measured and ${remaining()} Do not stop because an idea needed files outside Allowed paths. Pick the next hypothesis that fits within Allowed paths (${config.allowedPaths.join(', ')}), implement it, and run measure_change. Call finish again only if no further in-policy idea can be tested in the remaining time.`,
-              done: false,
-              summary: 'No candidate measured yet; test the next in-policy idea.',
-            };
-          }
-          await save({ title: subject(str(input, 'title')), summary });
-          return { text: summary, done: true, summary: 'Finished.' };
-        },
-      ),
+    const config = loaded.config.agents.optimizer;
+    const protectedPaths = new Set(loaded.benchmarks.flatMap((item) => item.protectedPaths));
+    const id = newId();
+    const branch = `speedpatrol/speedup-${benchmark.id.replace(/[^a-z0-9-]+/g, '-')}-${id.slice(-4)}`;
+    const worktree = store.workspacePath('worktrees', id);
+    const verificationDir = store.workspacePath('worktrees', `${id}-verify`);
+    const verificationBaseDir = store.workspacePath('worktrees', `${id}-verify-base`);
+    const now = () => new Date().toISOString();
+    let experiment: Experiment = {
+      id,
+      target: {
+        benchmark: benchmark.id,
+        metric: options.baseRun?.results.find((r) => r.benchmark === benchmark.id)?.primary ?? '',
+      },
+      status: 'proposed',
+      createdAt: now(),
+      updatedAt: now(),
+      branch,
+      worktree,
+      baseSha: options.baseSha,
+    };
+    const save = async (patch: Partial<Experiment>) => {
+      experiment = { ...experiment, ...patch, updatedAt: now() };
+      await store.saveExperiment(experiment);
+    };
+    const rawConfigFile = relative(loaded.source, `${loaded.dir}/speedpatrol.yml`);
+    const configInRepo = rawConfigFile !== '..' && !rawConfigFile.startsWith(`..${sep}`) && !isAbsolute(rawConfigFile);
+    const configFile = configInRepo ? normalizePolicyPath(rawConfigFile) : undefined;
+    const configDir = configInRepo ? normalizePolicyPath(relative(loaded.source, loaded.dir)) : undefined;
+    const configGuards = [
+      ...new Set(['.speedpatrol', ...(configDir ? [configDir] : []), ...(configFile ? [configFile] : [])]),
     ];
-    const outcome = await runRole({
-      role: 'optimizer',
-      use: config.use,
-      system: `${SYSTEM}\n\n# App guide\n\n${await readInstructions(loaded)}`,
-      prompt: `Make \`${benchmark.id}\` faster.\n\n${target()}`,
-      tools,
-      maxSteps: config.maxSteps,
-      timeoutMinutes: config.timeoutMinutes,
-      budgetUsd: config.budgetUsd,
-      workdir: worktree,
-      store,
-      secrets: loaded.config.app.secrets.map((name) => process.env[name] ?? '').filter(Boolean),
-      log,
-    });
-    if (outcome.stop !== 'done') {
-      await save({ status: 'failed', reason: outcome.error });
-      return { experiment };
-    }
-    if (!(await tryGit(worktree, ['status', '--porcelain', '--untracked-files=all']))) {
-      await save({ status: 'rejected', reason: 'The optimizer made no change.' });
-      return { experiment };
-    }
-    const violation = await worktreePolicyViolation(worktree, config.allowedPaths, protectedPaths, configGuards);
-    if (violation) {
-      await save({ status: 'rejected', reason: violation });
-      return { experiment };
-    }
-    const candidateDiff = await git(worktree, ['diff', '--binary', 'HEAD']);
-    await git(worktree, ['add', '--update']);
-    // Supply a fallback identity only when the repo has none. Git controls signing.
-    const identity = (await tryGit(worktree, ['config', 'user.email']))
-      ? []
-      : ['-c', 'user.name=Speedpatrol', '-c', 'user.email=speedpatrol@users.noreply.github.com'];
-    await git(worktree, [
-      ...identity,
-      'commit',
-      '-q',
-      '-m',
-      `perf(${loaded.config.agents.optimizer.commitScope ?? benchmark.id}): ${subject(experiment.title ?? hypothesis ?? experiment.summary ?? 'speed up')}`,
-      '-m',
-      `${experiment.summary ?? ''}\n\nProposed by the Speedpatrol optimizer.`,
-    ]);
     if (
-      (await git(worktree, ['status', '--porcelain', '--untracked-files=all'])) ||
-      (await git(worktree, ['diff', '--binary', options.baseSha, 'HEAD'])) !== candidateDiff
+      config.checks.length === 0 ||
+      config.allowedPaths.length === 0 ||
+      benchmark.measures.length === 0 ||
+      benchmark.measures.some((path) => !isValidPolicyPath(path)) ||
+      [...protectedPaths].some((path) => !isValidPolicyPath(path)) ||
+      config.allowedPaths.some(
+        (path) =>
+          !isValidPolicyPath(path) ||
+          !benchmark.measures.some((measured) => pathMatchesEntry(path, measured)) ||
+          [...protectedPaths].some((protectedPath) => pathMatchesEntry(path, protectedPath)) ||
+          configGuards.some((guard) => pathMatchesEntry(path, guard) || pathMatchesEntry(guard, path)),
+      )
     ) {
-      await save({ status: 'rejected', reason: 'Repository hooks modified the validated experiment.' });
+      await save({ status: 'rejected', reason: 'Optimizer checks and allowedPaths must be declared.' });
       return { experiment };
     }
-    const headSha = await git(worktree, ['rev-parse', 'HEAD']);
-    await save({ status: 'measuring', headSha });
-    await git(loaded.source, ['worktree', 'add', '--detach', verificationDir, headSha]);
-    await prepare(loaded, verificationDir, log);
-    if (
-      (await git(verificationDir, ['status', '--porcelain', '--untracked-files=all'])) ||
-      (await git(verificationDir, ['rev-parse', 'HEAD'])) !== headSha
-    ) {
-      await save({ status: 'rejected', reason: 'Preparation modified the committed verification checkout.' });
-      return { experiment };
-    }
-    for (const command of config.checks) {
-      try {
-        const result = await runTimed({ command, cwd: verificationDir, timeoutMs: config.timeoutMinutes * 60_000 });
-        if (result.timedOut || result.code !== 0) {
-          throw new Error(
-            result.timedOut ? `timed out after ${config.timeoutMinutes * 60_000}ms` : `exit ${result.code}`,
-          );
-        }
-      } catch (error) {
-        await save({ status: 'rejected', reason: `Optimizer check failed: ${command}: ${(error as Error).message}` });
+    await save({});
+    await git(loaded.source, ['worktree', 'add', '-b', branch, worktree, options.baseSha]);
+    const critical = loaded.benchmarks.filter((b) => b.critical && b.id !== benchmark.id).map((b) => b.id);
+    const guard = [benchmark.id, ...critical];
+    try {
+      await prepare(loaded, worktree, log);
+      if (await git(worktree, ['diff', '--no-renames', '--name-only', 'HEAD'])) {
+        await save({ status: 'rejected', reason: 'Preparation modified tracked files before the optimizer started.' });
         return { experiment };
       }
-    }
-    if (
-      (await git(verificationDir, ['status', '--porcelain', '--untracked-files=all'])) ||
-      (await git(verificationDir, ['rev-parse', 'HEAD'])) !== headSha
-    ) {
-      await save({ status: 'rejected', reason: 'Optimizer checks modified the experiment worktree.' });
+      const deadline = Date.now() + config.timeoutMinutes * 60_000;
+      const remaining = () =>
+        `Working time remaining: ${Math.max(0, (deadline - Date.now()) / 60_000).toFixed(1)} minutes.`;
+      const policy = policyDescription(config.allowedPaths, config.checks, protectedPaths);
+      const target = () =>
+        `${policy}\n\n## Working budget\n${remaining()}\nSession limit: ${config.timeoutMinutes} minutes. Final A/B verification runs after finish.\n\n## Improvement requirements\n${JSON.stringify(loaded.config.thresholds)}\nOptimizer minimum improvement: ${(config.minImprovement * 100).toFixed(1)}%. The primary metric must also receive an improvement verdict.\n\n${targetDescription(benchmark, options.baseRun)}`;
+      let hypothesis: string | undefined;
+      let measurements = 0;
+      let emptyFinishRefused = false;
+      const tools = [
+        tool(
+          'get_target',
+          'The benchmark, primary metric, latest numbers, CPU hotspots, enforced policy (allowed paths, required checks, protected paths), improvement requirements and remaining working time.',
+          {},
+          [],
+          async () => ({ text: target() }),
+        ),
+        tool(
+          'check_policy',
+          'Read-only check of your current worktree edits against the enforced allowedPaths and untracked-file policy before running checks or measurement.',
+          {},
+          [],
+          async () => {
+            const violation = await worktreePolicyViolation(
+              worktree,
+              config.allowedPaths,
+              protectedPaths,
+              configGuards,
+            );
+            if (violation) {
+              return {
+                text: `Policy violation: ${violation}\nAllowed paths: ${config.allowedPaths.join(', ')}`,
+                summary: 'Policy violation detected.',
+              };
+            }
+            const changed = (await git(worktree, ['diff', '--no-renames', '--name-only', 'HEAD']))
+              .split('\n')
+              .filter(Boolean);
+            return {
+              text:
+                changed.length > 0
+                  ? `Policy OK. Changed allowed paths: ${changed.join(', ')}`
+                  : `Policy OK (no changes yet). Allowed paths: ${config.allowedPaths.join(', ')}`,
+              summary: 'Policy OK.',
+            };
+          },
+        ),
+        tool(
+          'measure_change',
+          'A/B measure your worktree against the base commit, for the target and the critical benchmarks. Checks path policy first and returns duration and remaining working time. Keep the machine idle while it runs.',
+          {},
+          [],
+          async () => {
+            const violation = await worktreePolicyViolation(
+              worktree,
+              config.allowedPaths,
+              protectedPaths,
+              configGuards,
+            );
+            if (violation) {
+              return {
+                text: `Refused to measure: ${violation}\nAllowed paths: ${config.allowedPaths.join(', ')}\nRevert disallowed changes or remove untracked files before measuring.`,
+                summary: 'Blocked by path policy.',
+              };
+            }
+            const started = Date.now();
+            const { comparison } = await abCompare({
+              loaded,
+              store,
+              base: { label: 'base', dir: base.dir },
+              head: { label: 'experiment', dir: worktree },
+              only: guard,
+              rounds: 1,
+              profile: false,
+              log,
+            });
+            measurements++;
+            return {
+              text: `${comparisonMarkdown(comparison)}\n\nA/B duration: ${((Date.now() - started) / 60_000).toFixed(1)} minutes. ${remaining()}\nFinish a promising candidate for full verification; revert unsuccessful edits and try another in-policy hypothesis while time remains.`,
+              summary: `Measured: ${comparison.verdict}.`,
+            };
+          },
+          { exclusive: true },
+        ),
+        tool('git_diff', 'Your changes so far.', {}, [], async () => ({
+          text: (await tryGit(worktree, ['diff', 'HEAD'])) || 'No changes yet.',
+        })),
+        tool(
+          'set_hypothesis',
+          'Record the hypothesis you are testing.',
+          { hypothesis: { type: 'string', description: 'One or two sentences.' } },
+          ['hypothesis'],
+          async (input) => {
+            hypothesis = optionalStr(input, 'hypothesis');
+            await save({ hypothesis });
+            return { text: 'Recorded.' };
+          },
+        ),
+        ...repoTools(worktree),
+        tool(
+          'finish',
+          'Finish with a title and the change.',
+          {
+            title: {
+              type: 'string',
+              description:
+                'What the code change does, in the imperative and under 60 characters, e.g. "batch the order lookups in loadOrders". No metric names or numbers: Speedpatrol adds the measured speed-up.',
+            },
+            summary: { type: 'string', description: 'What you changed and why it is faster, for the reviewer.' },
+          },
+          ['title', 'summary'],
+          async (input) => {
+            const summary = str(input, 'summary');
+            const clean = !(await tryGit(worktree, ['status', '--porcelain', '--untracked-files=all']));
+            if (clean && measurements === 0 && !emptyFinishRefused && deadline - Date.now() > 60_000) {
+              emptyFinishRefused = true;
+              return {
+                text: `Refused to finish yet: no in-policy candidate has been measured and ${remaining()} Do not stop because an idea needed files outside Allowed paths. Pick the next hypothesis that fits within Allowed paths (${config.allowedPaths.join(', ')}), implement it, and run measure_change. Call finish again only if no further in-policy idea can be tested in the remaining time.`,
+                done: false,
+                summary: 'No candidate measured yet; test the next in-policy idea.',
+              };
+            }
+            await save({ title: subject(str(input, 'title')), summary });
+            return { text: summary, done: true, summary: 'Finished.' };
+          },
+        ),
+      ];
+      const outcome = await runRole({
+        role: 'optimizer',
+        use: config.use,
+        system: `${SYSTEM}\n\n# App guide\n\n${await readInstructions(loaded)}`,
+        prompt: `Make \`${benchmark.id}\` faster.\n\n${target()}`,
+        tools,
+        maxSteps: config.maxSteps,
+        timeoutMinutes: config.timeoutMinutes,
+        budgetUsd: config.budgetUsd,
+        workdir: worktree,
+        store,
+        secrets: loaded.config.app.secrets.map((name) => process.env[name] ?? '').filter(Boolean),
+        log,
+      });
+      if (outcome.stop !== 'done') {
+        await save({ status: 'failed', reason: outcome.error });
+        return { experiment };
+      }
+      if (!(await tryGit(worktree, ['status', '--porcelain', '--untracked-files=all']))) {
+        await save({ status: 'rejected', reason: 'The optimizer made no change.' });
+        return { experiment };
+      }
+      const violation = await worktreePolicyViolation(worktree, config.allowedPaths, protectedPaths, configGuards);
+      if (violation) {
+        await save({ status: 'rejected', reason: violation });
+        return { experiment };
+      }
+      const candidateDiff = await git(worktree, ['diff', '--binary', 'HEAD']);
+      await git(worktree, ['add', '--update']);
+      // Supply a fallback identity only when the repo has none. Git controls signing.
+      const identity = (await tryGit(worktree, ['config', 'user.email']))
+        ? []
+        : ['-c', 'user.name=Speedpatrol', '-c', 'user.email=speedpatrol@users.noreply.github.com'];
+      await git(worktree, [
+        ...identity,
+        'commit',
+        '-q',
+        '-m',
+        `perf(${loaded.config.agents.optimizer.commitScope ?? benchmark.id}): ${subject(experiment.title ?? hypothesis ?? experiment.summary ?? 'speed up')}`,
+        '-m',
+        `${experiment.summary ?? ''}\n\nProposed by the Speedpatrol optimizer.`,
+      ]);
+      if (
+        (await git(worktree, ['status', '--porcelain', '--untracked-files=all'])) ||
+        (await git(worktree, ['diff', '--binary', options.baseSha, 'HEAD'])) !== candidateDiff
+      ) {
+        await save({ status: 'rejected', reason: 'Repository hooks modified the validated experiment.' });
+        return { experiment };
+      }
+      const headSha = await git(worktree, ['rev-parse', 'HEAD']);
+      await save({ status: 'measuring', headSha });
+      await git(loaded.source, ['worktree', 'add', '--detach', verificationDir, headSha]);
+      await prepare(loaded, verificationDir, log);
+      if (
+        (await git(verificationDir, ['status', '--porcelain', '--untracked-files=all'])) ||
+        (await git(verificationDir, ['rev-parse', 'HEAD'])) !== headSha
+      ) {
+        await save({ status: 'rejected', reason: 'Preparation modified the committed verification checkout.' });
+        return { experiment };
+      }
+      for (const command of config.checks) {
+        try {
+          const result = await runTimed({ command, cwd: verificationDir, timeoutMs: config.timeoutMinutes * 60_000 });
+          if (result.timedOut || result.code !== 0) {
+            throw new Error(
+              result.timedOut ? `timed out after ${config.timeoutMinutes * 60_000}ms` : `exit ${result.code}`,
+            );
+          }
+        } catch (error) {
+          await save({ status: 'rejected', reason: `Optimizer check failed: ${command}: ${(error as Error).message}` });
+          return { experiment };
+        }
+      }
+      if (
+        (await git(verificationDir, ['status', '--porcelain', '--untracked-files=all'])) ||
+        (await git(verificationDir, ['rev-parse', 'HEAD'])) !== headSha
+      ) {
+        await save({ status: 'rejected', reason: 'Optimizer checks modified the experiment worktree.' });
+        return { experiment };
+      }
+      await git(loaded.source, ['worktree', 'remove', '--force', verificationDir]);
+      await git(loaded.source, ['worktree', 'add', '--detach', verificationDir, headSha]);
+      await git(loaded.source, ['worktree', 'add', '--detach', verificationBaseDir, options.baseSha]);
+      return await verify(loaded, store, experiment, verificationBaseDir, verificationDir, guard, save, log);
+    } catch (error) {
+      await save({ status: 'failed', reason: (error as Error).message });
       return { experiment };
+    } finally {
+      for (const dir of [verificationDir, verificationBaseDir]) {
+        if (existsSync(dir)) await removeCheckout(loaded.source, dir);
+      }
+      // A rejected or failed experiment leaves nothing behind; an improved one
+      // keeps its branch for the PR.
+      if (experiment.status !== 'improved') {
+        if (existsSync(worktree)) await removeCheckout(loaded.source, worktree);
+        await tryGit(loaded.source, ['branch', '-D', branch]);
+      }
     }
-    await git(loaded.source, ['worktree', 'remove', '--force', verificationDir]);
-    await git(loaded.source, ['worktree', 'add', '--detach', verificationDir, headSha]);
-    await git(loaded.source, ['worktree', 'add', '--detach', verificationBaseDir, options.baseSha]);
-    return await verify(loaded, store, experiment, verificationBaseDir, verificationDir, guard, save, log);
-  } catch (error) {
-    await save({ status: 'failed', reason: (error as Error).message });
-    return { experiment };
   } finally {
     await base.release();
-    for (const dir of [verificationDir, verificationBaseDir]) {
-      if (existsSync(dir)) await removeCheckout(loaded.source, dir);
-    }
-    // A rejected or failed experiment leaves nothing behind; an improved one
-    // keeps its branch for the PR.
-    if (experiment.status !== 'improved') {
-      if (existsSync(worktree)) await removeCheckout(loaded.source, worktree);
-      await tryGit(loaded.source, ['branch', '-D', branch]);
-    }
   }
 }
 

@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Store } from '@speedpatrol/core';
 import { expect, test, vi } from 'vitest';
 import { checkout, checkoutLeased, pruneCheckouts, removeCheckout } from './compare.js';
@@ -175,3 +176,73 @@ test('pruneCheckouts respects live checkout leases and cleans stale dead-PID lea
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('a lease acquired while pruning is starting removal coordinates via cache lock and preserves the checkout', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'speedpatrol-lease-race-'));
+  const repo = join(root, 'repo');
+  const bin = join(root, 'bin');
+  const started = join(root, 'remove-started');
+  const proceed = join(root, 'remove-proceed');
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  let pruning: Promise<unknown> | undefined;
+  let acquiring: ReturnType<typeof checkoutLeased> | undefined;
+  let leased: Awaited<ReturnType<typeof checkoutLeased>> | undefined;
+  try {
+    await mkdir(repo);
+    await mkdir(bin);
+    execFileSync(realGit, ['init', '-q', repo]);
+    await writeFile(join(repo, 'app.cjs'), 'console.log(1);\n');
+    execFileSync(realGit, ['add', '.'], { cwd: repo });
+    execFileSync(
+      realGit,
+      [
+        '-c',
+        'user.name=Test',
+        '-c',
+        'user.email=test@example.com',
+        '-c',
+        'commit.gpgsign=false',
+        'commit',
+        '-qm',
+        'fixture',
+      ],
+      { cwd: repo },
+    );
+    vi.stubEnv('XDG_CACHE_HOME', join(root, 'cache'));
+    const store = new Store(join(repo, '.speedpatrol'));
+    const cached = await checkout(repo, store, 'HEAD');
+
+    await writeFile(
+      join(bin, 'git'),
+      `#!/usr/bin/env node
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+if (process.argv[2] === 'worktree' && process.argv[3] === 'remove') {
+  fs.writeFileSync(${JSON.stringify(started)}, 'ready');
+  const deadline = Date.now() + 10000;
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  while (!fs.existsSync(${JSON.stringify(proceed)}) && Date.now() < deadline) Atomics.wait(pause, 0, 0, 10);
+}
+const result = spawnSync(${JSON.stringify(realGit)}, process.argv.slice(2), { stdio: 'inherit' });
+process.exit(result.status ?? 1);
+`,
+    );
+    await chmod(join(bin, 'git'), 0o755);
+    vi.stubEnv('PATH', `${bin}:${process.env.PATH}`);
+    pruning = pruneCheckouts(repo, store, { max: 0 });
+    await expect.poll(() => existsSync(started)).toBe(true);
+    acquiring = checkoutLeased(repo, store, cached.sha);
+    await Promise.race([acquiring, delay(200)]);
+    await writeFile(proceed, 'continue');
+    await pruning;
+    leased = await acquiring;
+    expect(existsSync(join(leased.dir, 'app.cjs'))).toBe(true);
+  } finally {
+    await writeFile(proceed, 'continue');
+    await pruning;
+    leased ??= await acquiring;
+    await leased?.release();
+    vi.unstubAllEnvs();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20_000);

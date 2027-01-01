@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
-import { mkdir, readdir, realpath, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, realpath, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   type BaselineEntry,
   type Comparison,
@@ -123,6 +124,42 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+async function withCheckoutCacheLock<T>(store: Store, fn: () => Promise<T>): Promise<T> {
+  const root = store.workspacePath('checkouts');
+  const lockDir = join(root, '.lock');
+  const ownerFile = join(lockDir, 'owner');
+  await mkdir(root, { recursive: true });
+  let acquired = false;
+  while (!acquired) {
+    try {
+      await mkdir(lockDir);
+      await writeFile(ownerFile, `${process.pid}\n`);
+      acquired = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      const ownerText = await readFile(ownerFile, 'utf8').catch(() => undefined);
+      const ownerPid = ownerText ? Number(ownerText.trim()) : Number.NaN;
+      if (Number.isInteger(ownerPid) && !isPidAlive(ownerPid)) {
+        await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+        continue;
+      }
+      if (ownerText === undefined) {
+        const info = await stat(lockDir).catch(() => undefined);
+        if (info && Date.now() - info.mtimeMs > 5_000) {
+          await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+          continue;
+        }
+      }
+      await delay(15);
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 function checkoutEntryName(store: Store, dirOrName: string): string | undefined {
   const root = resolve(store.workspacePath('checkouts'));
   const resolved = resolve(dirOrName);
@@ -136,12 +173,7 @@ function checkoutEntryName(store: Store, dirOrName: string): string | undefined 
   return undefined;
 }
 
-/**
- * Marks one or more cached checkouts as actively used by this process so
- * concurrent `pruneCheckouts()` calls (in this process or another) do not
- * delete them until `release()` runs.
- */
-async function leaseCheckout(store: Store, ...dirs: Array<string | undefined>): Promise<() => Promise<void>> {
+async function leaseCheckoutUnlocked(store: Store, ...dirs: Array<string | undefined>): Promise<() => Promise<void>> {
   const names = new Set<string>();
   for (const dir of dirs) {
     if (!dir) continue;
@@ -165,6 +197,15 @@ async function leaseCheckout(store: Store, ...dirs: Array<string | undefined>): 
   };
 }
 
+/**
+ * Marks one or more cached checkouts as actively used by this process so
+ * concurrent `pruneCheckouts()` calls (in this process or another) do not
+ * delete them until `release()` runs.
+ */
+async function leaseCheckout(store: Store, ...dirs: Array<string | undefined>): Promise<() => Promise<void>> {
+  return await withCheckoutCacheLock(store, () => leaseCheckoutUnlocked(store, ...dirs));
+}
+
 async function activeLeasedCheckouts(store: Store): Promise<Set<string>> {
   const leaseDir = store.workspacePath('checkouts', '.leases');
   const active = new Set<string>();
@@ -185,6 +226,28 @@ async function activeLeasedCheckouts(store: Store): Promise<Set<string>> {
   return active;
 }
 
+async function ensureCheckoutUnlocked(repo: string, store: Store, sha: string): Promise<{ dir: string; sha: string }> {
+  const dir = store.workspacePath('checkouts', sha.slice(0, 12));
+  if (existsSync(dir)) {
+    const currentCommon = await tryGit(repo, ['rev-parse', '--git-common-dir']);
+    const cachedCommon = await tryGit(dir, ['rev-parse', '--git-common-dir']);
+    const cachedHead = await tryGit(dir, ['rev-parse', 'HEAD']);
+    const sameRepository =
+      currentCommon &&
+      cachedCommon &&
+      (await realpath(resolve(repo, currentCommon))) === (await realpath(resolve(dir, cachedCommon)));
+    if (!sameRepository || cachedHead !== sha) await removeCheckout(repo, dir);
+  }
+  if (!existsSync(dir)) {
+    await mkdir(store.workspacePath('checkouts'), { recursive: true });
+    await git(repo, ['worktree', 'add', '--detach', '--force', dir, sha]);
+  } else {
+    const now = new Date();
+    await utimes(dir, now, now).catch(() => {});
+  }
+  return { dir, sha };
+}
+
 /**
  * A detached worktree of `ref`, so a ref can be measured next to the working
  * checkout. Speedpatrol keeps them in the profile's external cache and reuses one per sha.
@@ -192,30 +255,7 @@ async function activeLeasedCheckouts(store: Store): Promise<Set<string>> {
 export async function checkout(repo: string, store: Store, ref: string): Promise<{ dir: string; sha: string }> {
   const sha = await tryGit(repo, ['rev-parse', '--verify', `${ref}^{commit}`]);
   if (!sha) throw new MeasureError(`Unknown git ref: ${ref}`);
-  const dir = store.workspacePath('checkouts', sha.slice(0, 12));
-  const release = await leaseCheckout(store, dir);
-  try {
-    if (existsSync(dir)) {
-      const currentCommon = await tryGit(repo, ['rev-parse', '--git-common-dir']);
-      const cachedCommon = await tryGit(dir, ['rev-parse', '--git-common-dir']);
-      const cachedHead = await tryGit(dir, ['rev-parse', 'HEAD']);
-      const sameRepository =
-        currentCommon &&
-        cachedCommon &&
-        (await realpath(resolve(repo, currentCommon))) === (await realpath(resolve(dir, cachedCommon)));
-      if (!sameRepository || cachedHead !== sha) await removeCheckout(repo, dir);
-    }
-    if (!existsSync(dir)) {
-      await mkdir(store.workspacePath('checkouts'), { recursive: true });
-      await git(repo, ['worktree', 'add', '--detach', '--force', dir, sha]);
-    } else {
-      const now = new Date();
-      await utimes(dir, now, now).catch(() => {});
-    }
-    return { dir, sha };
-  } finally {
-    await release();
-  }
+  return await withCheckoutCacheLock(store, () => ensureCheckoutUnlocked(repo, store, sha));
 }
 
 /**
@@ -230,14 +270,16 @@ export async function checkoutLeased(
   const sha = await tryGit(repo, ['rev-parse', '--verify', `${ref}^{commit}`]);
   if (!sha) throw new MeasureError(`Unknown git ref: ${ref}`);
   const dir = store.workspacePath('checkouts', sha.slice(0, 12));
-  const release = await leaseCheckout(store, dir);
-  try {
-    const result = await checkout(repo, store, sha);
-    return { ...result, release };
-  } catch (error) {
-    await release();
-    throw error;
-  }
+  return await withCheckoutCacheLock(store, async () => {
+    const release = await leaseCheckoutUnlocked(store, dir);
+    try {
+      const result = await ensureCheckoutUnlocked(repo, store, sha);
+      return { ...result, release };
+    } catch (error) {
+      await release();
+      throw error;
+    }
+  });
 }
 
 export async function removeCheckout(repo: string, dir: string): Promise<void> {
@@ -258,38 +300,38 @@ export async function pruneCheckouts(
 ): Promise<string[]> {
   const root = store.workspacePath('checkouts');
   if (!existsSync(root)) return [];
-  const active = await activeLeasedCheckouts(store);
-  const keep = new Set<string>(active);
-  for (const item of options.keep ?? []) {
-    if (!item) continue;
-    const base = basename(item);
-    keep.add(base);
-    if (base.length > 12) keep.add(base.slice(0, 12));
-  }
-  const max = Math.max(0, options.max ?? 2);
-  const entries = await readdir(root, { withFileTypes: true });
-  const candidates: Array<{ name: string; dir: string; mtimeMs: number }> = [];
-  let kept = 0;
-  for (const entry of entries) {
-    if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
-    const dir = join(root, entry.name);
-    if (keep.has(entry.name)) {
-      kept++;
-      continue;
+  return await withCheckoutCacheLock(store, async () => {
+    const active = await activeLeasedCheckouts(store);
+    const keep = new Set<string>(active);
+    for (const item of options.keep ?? []) {
+      if (!item) continue;
+      const base = basename(item);
+      keep.add(base);
+      if (base.length > 12) keep.add(base.slice(0, 12));
     }
-    const info = await stat(dir).catch(() => undefined);
-    candidates.push({ name: entry.name, dir, mtimeMs: info?.mtimeMs ?? 0 });
-  }
-  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  const spare = Math.max(0, max - kept);
-  const removed: string[] = [];
-  for (const item of candidates.slice(spare)) {
-    const currentActive = await activeLeasedCheckouts(store);
-    if (currentActive.has(item.name)) continue;
-    await removeCheckout(repo, item.dir);
-    removed.push(item.dir);
-  }
-  return removed;
+    const max = Math.max(0, options.max ?? 2);
+    const entries = await readdir(root, { withFileTypes: true });
+    const candidates: Array<{ name: string; dir: string; mtimeMs: number }> = [];
+    let kept = 0;
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+      const dir = join(root, entry.name);
+      if (keep.has(entry.name)) {
+        kept++;
+        continue;
+      }
+      const info = await stat(dir).catch(() => undefined);
+      candidates.push({ name: entry.name, dir, mtimeMs: info?.mtimeMs ?? 0 });
+    }
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const spare = Math.max(0, max - kept);
+    const removed: string[] = [];
+    for (const item of candidates.slice(spare)) {
+      await removeCheckout(repo, item.dir);
+      removed.push(item.dir);
+    }
+    return removed;
+  });
 }
 
 export type Side = { label: string; dir: string };
